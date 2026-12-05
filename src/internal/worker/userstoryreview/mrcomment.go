@@ -465,31 +465,57 @@ func MrCommentProcessorWorkflow(ctx workflow.Context, in MrCommentInput) (MrComm
 			return result, fmt.Errorf("collect tickets from %s: %w", found.RefinementBranch, err)
 		}
 
-		// Interpret the comment against those tickets with the LLM.
+		// Interpret the comment against those tickets with the LLM, then
+		// validate deterministically. A ticket-content failure is fed back
+		// into one more interpretation: the frozen bad reply can never
+		// succeed by retrying the apply activity, but the model can correct
+		// its output when told what was wrong.
 		var interpretation CommentInterpretation
-		if err := workflow.ExecuteActivity(ctx, InterpretCommentName, InterpretCommentInput{
-			Repository: in.Repository,
-			MRNumber:   in.MRNumber,
-			MRTitle:    in.MRTitle,
-			Comment: CommentFeedback{
-				ID:           rc.ID,
-				Body:         rc.Body,
-				Author:       commentIn.CommentAuthor,
-				PositionFile: rc.PositionFile,
-				PositionLine: rc.PositionLine,
-			},
-			Tickets: tickets,
-		}).Get(ctx, &interpretation); err != nil {
-			return result, fmt.Errorf("interpret comment %d: %w", rc.ID, err)
-		}
+		var updates []TicketUpdate
+		validationErr := ""
+		for attempt := 1; ; attempt++ {
+			if err := workflow.ExecuteActivity(ctx, InterpretCommentName, InterpretCommentInput{
+				Repository: in.Repository,
+				MRNumber:   in.MRNumber,
+				MRTitle:    in.MRTitle,
+				Comment: CommentFeedback{
+					ID:           rc.ID,
+					Body:         rc.Body,
+					Author:       commentIn.CommentAuthor,
+					PositionFile: rc.PositionFile,
+					PositionLine: rc.PositionLine,
+				},
+				Tickets:         tickets,
+				ValidationError: validationErr,
+			}).Get(ctx, &interpretation); err != nil {
+				return result, fmt.Errorf("interpret comment %d: %w", rc.ID, err)
+			}
 
-		// Deterministic validation before anything is committed: the
-		// interpretation may only rewrite ticket files the MR carries, and
-		// a comment with a reported inline position on one of those
-		// tickets may only update that ticket.
-		updates, err := validatedUpdates(interpretation, tickets, commentIn)
-		if err != nil {
-			return result, fmt.Errorf("interpret comment %d: %w", rc.ID, err)
+			// Deterministic validation before anything is committed: the
+			// interpretation may only rewrite ticket files the MR carries,
+			// and a comment with a reported inline position on one of those
+			// tickets may only update that ticket. Content is validated and
+			// normalized here, before ApplyTicketUpdates is scheduled.
+			var err error
+			updates, err = validatedUpdates(interpretation, tickets, commentIn)
+			if err == nil {
+				break
+			}
+			var contentErr *ticketContentError
+			if !errors.As(err, &contentErr) || attempt >= maxCommentInterpretationAttempts {
+				// The updates cannot be applied. Answer the comment anyway,
+				// explaining the failure, so the MR is never left
+				// unanswered, then fail the run for operators.
+				if postErr := postFailureResponse(ctx, commentIn, err); postErr != nil {
+					return result, fmt.Errorf("interpret comment %d: %w (posting failure response: %v)",
+						rc.ID, err, postErr)
+				}
+				return result, fmt.Errorf("interpret comment %d: %w", rc.ID, err)
+			}
+			validationErr = err.Error()
+			logger.Info("ticket update failed validation; re-interpreting comment",
+				"repository", in.Repository, "mr", in.MRNumber, "comment", rc.ID,
+				"attempt", attempt, "error", validationErr)
 		}
 
 		commentRes := MrCommentResult{
@@ -509,6 +535,13 @@ func MrCommentProcessorWorkflow(ctx workflow.Context, in MrCommentInput) (MrComm
 				CommentID:  rc.ID,
 				Updates:    updates,
 			}).Get(ctx, &applied); err != nil {
+				// Applying failed (a provider problem, or a ticket that
+				// changed under the run). Leave an answer on the MR before
+				// failing the run.
+				if postErr := postFailureResponse(ctx, commentIn, err); postErr != nil {
+					return result, fmt.Errorf("apply ticket updates to %s: %w (posting failure response: %v)",
+						found.RefinementBranch, err, postErr)
+				}
 				return result, fmt.Errorf("apply ticket updates to %s: %w", found.RefinementBranch, err)
 			}
 			commentRes.UpdatedFiles = applied.UpdatedFiles
@@ -545,13 +578,33 @@ func MrCommentProcessorWorkflow(ctx workflow.Context, in MrCommentInput) (MrComm
 	return result, nil
 }
 
+// maxCommentInterpretationAttempts bounds how often one comment is
+// interpreted when a deterministic ticket-content validation failure
+// makes the workflow ask the model again. The first attempt plus one
+// correction keeps a bad model reply from either failing the comment
+// silently or looping.
+const maxCommentInterpretationAttempts = 2
+
+// ticketContentError marks a deterministic ticket-content validation
+// failure: the update does not preserve the ticket's frontmatter or id.
+// The workflow can recover by re-interpreting the comment with the error
+// fed back to the model; retrying the same activity input cannot help.
+type ticketContentError struct {
+	err error
+}
+
+func (e *ticketContentError) Error() string { return e.err.Error() }
+func (e *ticketContentError) Unwrap() error { return e.err }
+
 // validatedUpdates checks the LLM's proposed ticket updates against
-// what the workflow knows. It fails the run (retryable through
-// Temporal) when the interpretation wants to rewrite a file that is
-// not one of the MR's tickets, update the same ticket twice, or empty
-// a ticket; a comment with a reported inline position on one of the
-// tickets may only update that ticket; a non-actionable comment
-// updates nothing.
+// what the workflow knows. It fails the run when the interpretation
+// wants to rewrite a file that is not one of the MR's tickets, update
+// the same ticket twice, or empty a ticket; a comment with a reported
+// inline position on one of the tickets may only update that ticket; a
+// non-actionable comment updates nothing. Each update's content is
+// normalized (a leading "### <path>" heading is stripped) and validated
+// against the ticket's current frontmatter and id before the activity is
+// scheduled, so a deterministic content error is never retried there.
 func validatedUpdates(interpretation CommentInterpretation, tickets []RefinementTicket, in MrCommentInput) ([]TicketUpdate, error) {
 	switch interpretation.Classification {
 	case ClassificationNone:
@@ -565,8 +618,10 @@ func validatedUpdates(interpretation CommentInterpretation, tickets []Refinement
 	}
 
 	ticketPaths := make(map[string]bool, len(tickets))
+	ticketContent := make(map[string]string, len(tickets))
 	for _, t := range tickets {
 		ticketPaths[t.Path] = true
+		ticketContent[t.Path] = t.Content
 	}
 
 	var updates []TicketUpdate
@@ -578,12 +633,16 @@ func validatedUpdates(interpretation CommentInterpretation, tickets []Refinement
 		if seen[u.Path] {
 			return nil, fmt.Errorf("duplicate update for %s", u.Path)
 		}
+		u.Content = normalizeTicketContent(u.Content)
 		if strings.TrimSpace(u.Content) == "" {
 			return nil, fmt.Errorf("update for %s is empty", u.Path)
 		}
 		if ticketPaths[in.PositionFile] && u.Path != in.PositionFile {
 			return nil, fmt.Errorf("comment is positioned on %s but the interpretation updates %s",
 				in.PositionFile, u.Path)
+		}
+		if err := validateTicketUpdate(ticketContent[u.Path], u.Content); err != nil {
+			return nil, &ticketContentError{err: fmt.Errorf("update for %s: %w", u.Path, err)}
 		}
 		seen[u.Path] = true
 		updates = append(updates, u)
@@ -665,6 +724,40 @@ func buildResponseComment(in MrCommentInput, interpretation CommentInterpretatio
 	} else {
 		b.WriteString("No ticket changes were needed.\n")
 	}
+	return b.String()
+}
+
+// postFailureResponse posts the comment that explains why a comment's
+// ticket updates could not be applied. The response carries the same
+// marker as a successful answer, so the comment is not left unanswered
+// and a later run does not try to apply the same frozen interpretation
+// again. Its error is returned so callers can report both failures.
+func postFailureResponse(ctx workflow.Context, in MrCommentInput, cause error) error {
+	var posted PostResponseCommentResult
+	return workflow.ExecuteActivity(ctx, PostResponseCommentName, PostResponseCommentInput{
+		Repository: in.Repository,
+		MRNumber:   in.MRNumber,
+		Body:       buildFailureResponseComment(in, cause),
+	}).Get(ctx, &posted)
+}
+
+// buildFailureResponseComment composes the answer posted when the
+// ticket updates for a comment could not be applied: the marker line,
+// the reason, and a request for the user to rephrase so a later comment
+// can retry.
+func buildFailureResponseComment(in MrCommentInput, cause error) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\n\n", responseMarkerFor(in.CommentID))
+
+	intro := "Thanks for the feedback."
+	if in.CommentAuthor != "" {
+		intro = fmt.Sprintf("Thanks for the feedback, **@%s**.", in.CommentAuthor)
+	}
+	fmt.Fprintf(&b, "%s I could not apply the ticket changes for this comment.\n\n", intro)
+	if cause != nil {
+		fmt.Fprintf(&b, "**Reason:** %s\n\n", strings.TrimSpace(cause.Error()))
+	}
+	b.WriteString("No ticket changes were committed. Please rephrase the feedback or add more detail, and I will try again.\n")
 	return b.String()
 }
 

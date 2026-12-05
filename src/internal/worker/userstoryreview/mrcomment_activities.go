@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/temporal"
 
 	"minas-tirith/internal/llm"
 	"minas-tirith/internal/provider"
@@ -346,6 +347,11 @@ type InterpretCommentInput struct {
 	// Tickets are the MR's implementation tickets with their current
 	// content.
 	Tickets []RefinementTicket `json:"tickets"`
+	// ValidationError carries the reason a previous interpretation was
+	// rejected, when the workflow re-interprets the same comment after a
+	// deterministic ticket-content validation failure. The activity feeds
+	// it back to the model so the retry can correct the output.
+	ValidationError string `json:"validation_error,omitempty"`
 }
 
 // CommentFeedback is the user comment the agent interprets.
@@ -396,7 +402,7 @@ You receive one user comment and the merge request's current tickets (backlog.md
 - "summary": the comment gives feedback on the overall refinement and may affect any of the tickets.
 - "none": the comment is not feedback on the tickets (a greeting, thanks, or a question you should just answer in words).
 
-When the tickets need changes, return the full updated content of every changed ticket file. Preserve the YAML frontmatter block exactly except the updated_date line, keep the markdown sections (## Context, ## What needs to happen, ## Acceptance Criteria) and the backlog.md task format, and apply the user's feedback. Do not create, rename, or delete ticket files: update the existing ones only. When the comment references tickets, identify them by their file path and the TASK-id in their frontmatter.
+When the tickets need changes, return the full updated content of every changed ticket file. The content must be the ticket file itself: it must start with the YAML frontmatter line "---". Do not repeat the "### <path>" listing heading or the ticket path in the content. Preserve the YAML frontmatter block exactly except the updated_date line, keep the markdown sections (## Context, ## What needs to happen, ## Acceptance Criteria) and the backlog.md task format, and apply the user's feedback. Do not create, rename, or delete ticket files: update the existing ones only. When the comment references tickets, identify them by their file path and the TASK-id in their frontmatter.
 
 Respond with a single JSON object:
 {"classification": "inline" | "summary" | "none", "updates": [{"path": "...", "content": "...", "change_summary": "one sentence"}], "response": "acknowledging prose for the user, in markdown"}
@@ -424,6 +430,9 @@ func (a *Activities) InterpretComment(ctx context.Context, in InterpretCommentIn
 	var out CommentInterpretation
 	if _, err := a.llm.ChatJSON(ctx, commentInterpretationSystem, messages, &out); err != nil {
 		return CommentInterpretation{}, fmt.Errorf("interpret comment %d: %w", in.Comment.ID, err)
+	}
+	for i := range out.Updates {
+		out.Updates[i].Content = normalizeTicketContent(out.Updates[i].Content)
 	}
 	switch out.Classification {
 	case ClassificationInline, ClassificationSummary, ClassificationNone:
@@ -458,6 +467,10 @@ func commentInterpretationPrompt(in InterpretCommentInput) string {
 	fmt.Fprintf(&b, "\nThe merge request's current tickets (%d):\n\n", len(in.Tickets))
 	for _, t := range in.Tickets {
 		fmt.Fprintf(&b, "### %s\n\n%s\n\n", t.Path, t.Content)
+	}
+	if strings.TrimSpace(in.ValidationError) != "" {
+		fmt.Fprintf(&b, "Your previous response for this comment was rejected: %s\n", strings.TrimSpace(in.ValidationError))
+		b.WriteString("Return corrected full ticket content that begins with the YAML frontmatter line \"---\".\n")
 	}
 	return b.String()
 }
@@ -521,7 +534,12 @@ func (a *Activities) ApplyTicketUpdates(ctx context.Context, in ApplyTicketUpdat
 		}
 		content, err := updatedTicketContent(string(current.Content), u.Content, now)
 		if err != nil {
-			return ApplyTicketUpdatesResult{}, fmt.Errorf("update ticket %s: %w", u.Path, err)
+			// A ticket rewrite that loses its frontmatter or id is a
+			// deterministic model-output error: retrying the same update
+			// cannot succeed, so fail fast and let the workflow route the
+			// failure back to interpretation.
+			return ApplyTicketUpdatesResult{}, temporal.NewNonRetryableApplicationError(
+				fmt.Sprintf("update ticket %s: %v", u.Path, err), "TicketContentValidation", err)
 		}
 		changes = append(changes, provider.FileChange{Path: u.Path, Content: []byte(content)})
 		paths = append(paths, u.Path)
@@ -543,29 +561,56 @@ func (a *Activities) ApplyTicketUpdates(ctx context.Context, in ApplyTicketUpdat
 	return ApplyTicketUpdatesResult{UpdatedFiles: paths, CommitSHA: commit.SHA}, nil
 }
 
-// updatedTicketContent validates one ticket rewrite against the
-// ticket's current content and returns the content to commit. The
-// update must keep the ticket's frontmatter and its id — the agent
-// refines the tickets it generated, and a rewrite that lost either is
-// a bad interpretation, retried — and the updated_date line is set to
-// now. A ticket without frontmatter (not one the agent generated)
-// fails the update.
-func updatedTicketContent(original, updated, now string) (string, error) {
+// normalizeTicketContent strips the Markdown heading the comment
+// interpretation prompt uses to list each ticket ("### <path>") from
+// LLM-produced ticket content. The model occasionally copies that heading
+// into the content it returns; a backlog.md ticket file starts with its
+// YAML frontmatter, so a leading heading is prompt scaffolding, not ticket
+// content.
+func normalizeTicketContent(content string) string {
+	content = strings.TrimLeft(content, " \t\r\n")
+	for strings.HasPrefix(content, "#") {
+		_, rest, ok := strings.Cut(content, "\n")
+		if !ok {
+			return ""
+		}
+		content = strings.TrimLeft(rest, " \t\r\n")
+	}
+	return content
+}
+
+// validateTicketUpdate checks one normalized ticket rewrite against the
+// ticket's current content: the rewrite must keep the ticket's
+// frontmatter and its id. The agent refines the tickets it generated, so
+// a rewrite that lost either is a bad interpretation.
+func validateTicketUpdate(original, updated string) error {
 	_, origOK := frontmatterBlock(original)
 	_, updOK := frontmatterBlock(updated)
 	if origOK && !updOK {
-		return "", errors.New("updated ticket lost the frontmatter block")
+		return errors.New("updated ticket lost the frontmatter block")
 	}
 	if !origOK {
-		return "", errors.New("ticket carries no frontmatter to preserve")
+		return errors.New("ticket carries no frontmatter to preserve")
 	}
 	origID := parseStoryMeta(original).ID
 	updID := parseStoryMeta(updated).ID
 	if origID == "" {
-		return "", errors.New("ticket carries no id to preserve")
+		return errors.New("ticket carries no id to preserve")
 	}
 	if origID != updID {
-		return "", fmt.Errorf("updated ticket changed the id %q to %q", origID, updID)
+		return fmt.Errorf("updated ticket changed the id %q to %q", origID, updID)
+	}
+	return nil
+}
+
+// updatedTicketContent normalizes and validates one ticket rewrite
+// against the ticket's current content and returns the content to
+// commit. The updated_date line is set to now. A ticket without
+// frontmatter (not one the agent generated) fails the update.
+func updatedTicketContent(original, updated, now string) (string, error) {
+	updated = normalizeTicketContent(updated)
+	if err := validateTicketUpdate(original, updated); err != nil {
+		return "", err
 	}
 	content, ok := bumpUpdatedDate(updated, now)
 	if !ok {

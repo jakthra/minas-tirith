@@ -147,7 +147,29 @@ repository does not mean hand-editing the config file:
 go run ./cmd/install
 ```
 
-The flow asks three questions:
+Before onboarding, make sure Forgejo can reach the listener. The
+installer does not prompt for the listener URL; it is configuration:
+`--listener-url` / `INSTALL_LISTENER_URL`, defaulting to
+`http://localhost:9797`. That default only works when Forgejo and the
+listener share a network namespace. With the bundled
+`forgejo/docker-compose.yaml`, Forgejo runs in a container, so give the
+installer the host-mapping address instead:
+
+```sh
+go run ./cmd/install --listener-url http://169.254.1.2:9797
+```
+
+The container must also allow that address; the committed compose file
+does (`FORGEJO__webhook__ALLOWED_HOST_LIST=private,169.254.0.0/16`, see
+[Wiring up Forgejo](#wiring-up-forgejo)). After onboarding, confirm the
+first delivery succeeded in the repository's webhook settings (Recent
+Deliveries). A delivery error naming `webhook can only call allowed
+HTTP servers` or a connection failure means Forgejo cannot reach the
+listener URL: correct `--listener-url`, delete the unusable webhook, and
+rerun the installer.
+
+The prompt flow asks three questions (the listener URL is supplied as
+configuration, not asked for):
 
 1. **Git provider** — Forgejo is the only provider offered today,
    preselected; answer with its number or name.
@@ -190,7 +212,7 @@ removed.
 | Flag | Environment variable | Default | Description |
 | ---- | -------------------- | ------- | ----------- |
 | `--forgejo-url` | `FORGEJO_URL` | `http://localhost:3000` | Forgejo/Gitea instance the webhook is created on |
-| `--listener-url` | `INSTALL_LISTENER_URL` | `http://localhost:9797` | Listener base URL webhook deliveries target (the address Forgejo can reach, e.g. `http://169.254.1.2:9797` under rootless podman) |
+| `--listener-url` | `INSTALL_LISTENER_URL` | `http://localhost:9797` | Listener base URL webhook deliveries target. It must be reachable **from Forgejo**, not just from the machine running the listener: `localhost` only works when both share a network namespace. With the bundled rootless-podman Forgejo, use `http://169.254.1.2:9797`. |
 | `--watched-config` | `WATCHED_CONFIG` | `watched.yaml` | Watched-repositories config file to write |
 | `--webhook-events` | `INSTALL_WEBHOOK_EVENTS` | the agent event set | Comma-separated webhook events to subscribe |
 

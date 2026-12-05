@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/mock"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
 	"minas-tirith/internal/event"
@@ -1133,6 +1135,45 @@ func TestUpdatedTicketContent(t *testing.T) {
 		!strings.Contains(err.Error(), "changed the id") {
 		t.Errorf("error = %v, want changed id", err)
 	}
+
+	// The model sometimes copies the prompt's "### <path>" listing heading
+	// into the content. It is prompt scaffolding, not ticket content: it is
+	// stripped and the update validates normally.
+	prefixed := "### " + ticket2Path + "\n\n" + ticketFile(2, "Add login endpoint", ticket2MFA)
+	content, err = updatedTicketContent(original, prefixed, "2026-11-02 09:00")
+	if err != nil {
+		t.Fatalf("updatedTicketContent with a leading path heading: %v", err)
+	}
+	if !strings.HasPrefix(content, "---\n") {
+		t.Errorf("content does not start with the frontmatter after normalization:\n%s", content)
+	}
+	if strings.Contains(content, "### ") {
+		t.Errorf("content still carries the listing heading:\n%s", content)
+	}
+}
+
+func TestNormalizeTicketContent(t *testing.T) {
+	ticket := "---\nid: TASK-004\n---\n\nbody"
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{"frontmatter first", ticket, ticket},
+		{"path heading", "### backlog/tasks/task-004 - Implement splash screen.md\n\n" + ticket, ticket},
+		{"path heading with surrounding whitespace", "\n  ### path/to/ticket.md  \n\n\n" + ticket, ticket},
+		{"several headings", "# ticket\n## " + ticket2Path + "\n" + ticket, ticket},
+		{"heading without content", "### only/a/heading.md", ""},
+		{"body without frontmatter is left for validation", "No frontmatter.", "No frontmatter."},
+		{"empty", "   \n", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := normalizeTicketContent(tt.content); got != tt.want {
+				t.Errorf("normalizeTicketContent(%q) = %q, want %q", tt.content, got, tt.want)
+			}
+		})
+	}
 }
 
 func TestBumpUpdatedDate(t *testing.T) {
@@ -1242,6 +1283,12 @@ func TestApplyTicketUpdatesErrors(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "changed the id") {
 		t.Errorf("error = %v, want changed id failure", err)
+	}
+	// Deterministic content validation is non-retryable: retrying the same
+	// frozen update input can never succeed.
+	var appErr *temporal.ApplicationError
+	if !errors.As(err, &appErr) || !appErr.NonRetryable() {
+		t.Errorf("error = %v, want a non-retryable application error", err)
 	}
 
 	// A provider commit failure surfaces.
@@ -1647,12 +1694,183 @@ func TestMrCommentWorkflowUpdateForUnknownFile(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "is not a ticket of this merge request") {
 		t.Errorf("error = %v, want not-a-ticket validation failure", err)
 	}
+	// Nothing was committed, but the comment is answered: the agent
+	// explains on the MR why it could not apply the update.
 	comments, err := pf.ListMergeRequestComments(t.Context(), mrRepo, mrNumber)
 	if err != nil {
 		t.Fatalf("ListMergeRequestComments: %v", err)
 	}
-	if len(comments) != 0 {
-		t.Errorf("comments = %d, want none (nothing was committed)", len(comments))
+	if len(comments) != 1 {
+		t.Fatalf("comments = %d, want the one failure response", len(comments))
+	}
+	for _, want := range []string{
+		responseMarkerFor(100),
+		"could not apply the ticket changes",
+		"is not a ticket of this merge request",
+	} {
+		if !strings.Contains(comments[0].Body, want) {
+			t.Errorf("failure response misses %q:\n%s", want, comments[0].Body)
+		}
+	}
+}
+
+func TestMrCommentWorkflowTicketContentWithPathHeading(t *testing.T) {
+	// Reprocessing TASK-28's comment: the model returned each update with the
+	// "### <path>" listing heading before the frontmatter. Both updates must
+	// be normalized and committed instead of failing applyTicketUpdates.
+	pf := newRefinementFake(t)
+	updates := []TicketUpdate{
+		{
+			Path:          ticket2Path,
+			Content:       "### " + ticket2Path + "\n\n" + ticketFile(2, "Add login endpoint", ticket2MFA),
+			ChangeSummary: "Align the endpoint with the splash screen.",
+		},
+		{
+			Path:          ticket3Path,
+			Content:       "### " + ticket3Path + "\n\n" + ticketFile(3, "Add login tests", ticket3Rate),
+			ChangeSummary: "Add logging coverage.",
+		},
+	}
+	lf := llm.NewFake(interpretReply(ClassificationSummary,
+		"Aligned the splash screen and added the logging changes.", updates...))
+	env := newTestEnvWithClients(t, pf, lf)
+
+	env.ExecuteWorkflow(MrCommentWorkflow, commentInput(79, "Align the splash screen and add logging."))
+
+	var result MrCommentResult
+	if err := env.GetWorkflowResult(&result); err != nil {
+		t.Fatalf("workflow failed: %v", err)
+	}
+	if !result.Processed || !result.ResponsePosted {
+		t.Errorf("result = %+v, want processed with a response", result)
+	}
+	if fmt.Sprint(result.UpdatedFiles) != fmt.Sprint([]string{ticket2Path, ticket3Path}) {
+		t.Errorf("UpdatedFiles = %v, want both tickets", result.UpdatedFiles)
+	}
+	if result.CommitSHA == "" {
+		t.Error("CommitSHA is empty")
+	}
+	for path, want := range map[string]string{
+		ticket2Path: "Require MFA",
+		ticket3Path: "rate limiting",
+	} {
+		file, err := pf.GetFile(t.Context(), mrRepo, path, refineBranch)
+		if err != nil {
+			t.Fatalf("ticket %s not on the branch: %v", path, err)
+		}
+		if strings.Contains(string(file.Content), "### ") {
+			t.Errorf("ticket %s kept the listing heading:\n%s", path, file.Content)
+		}
+		if !strings.Contains(string(file.Content), want) {
+			t.Errorf("ticket %s misses %q:\n%s", path, want, file.Content)
+		}
+	}
+	comments, err := pf.ListMergeRequestComments(t.Context(), mrRepo, mrNumber)
+	if err != nil {
+		t.Fatalf("ListMergeRequestComments: %v", err)
+	}
+	if len(comments) != 1 || !strings.Contains(comments[0].Body, responseMarkerFor(79)) {
+		t.Errorf("comments = %+v, want the one response to comment 79", comments)
+	}
+}
+
+func TestMrCommentWorkflowReinterpretsAfterContentValidationFailure(t *testing.T) {
+	// A first interpretation whose content lost the frontmatter cannot be
+	// committed. The workflow re-interprets the comment with the validation
+	// error instead of retrying the frozen apply input; the corrected second
+	// interpretation commits normally.
+	pf := newRefinementFake(t)
+	bad := TicketUpdate{
+		Path:    ticket2Path,
+		Content: "### " + ticket2Path + "\n\nNo frontmatter, just prose.",
+	}
+	good := TicketUpdate{
+		Path:          ticket2Path,
+		Content:       ticketFile(2, "Add login endpoint", ticket2MFA),
+		ChangeSummary: "Require MFA on the login endpoint.",
+	}
+	lf := llm.NewFake(
+		interpretReply(ClassificationInline, "Updated the endpoint ticket.", bad),
+		interpretReply(ClassificationInline, "Corrected the endpoint ticket.", good),
+	)
+	env := newTestEnvWithClients(t, pf, lf)
+
+	env.ExecuteWorkflow(MrCommentWorkflow, commentInput(100, "Please require MFA."))
+
+	var result MrCommentResult
+	if err := env.GetWorkflowResult(&result); err != nil {
+		t.Fatalf("workflow failed: %v", err)
+	}
+	if !result.Processed || len(result.UpdatedFiles) != 1 || result.UpdatedFiles[0] != ticket2Path {
+		t.Errorf("result = %+v, want the corrected update applied", result)
+	}
+	calls := lf.Calls()
+	if len(calls) != 2 {
+		t.Fatalf("llm calls = %d, want 2 (the bad interpretation and its correction)", len(calls))
+	}
+	second := calls[1].Messages[0].Content
+	for _, want := range []string{"previous response", "rejected", "lost the frontmatter block"} {
+		if !strings.Contains(second, want) {
+			t.Errorf("re-interpretation prompt misses %q:\n%s", want, second)
+		}
+	}
+	file, err := pf.GetFile(t.Context(), mrRepo, ticket2Path, refineBranch)
+	if err != nil {
+		t.Fatalf("ticket not on the branch: %v", err)
+	}
+	if !strings.Contains(string(file.Content), "Require MFA") {
+		t.Errorf("branch content misses the corrected update:\n%s", file.Content)
+	}
+	comments, err := pf.ListMergeRequestComments(t.Context(), mrRepo, mrNumber)
+	if err != nil {
+		t.Fatalf("ListMergeRequestComments: %v", err)
+	}
+	if len(comments) != 1 || !strings.Contains(comments[0].Body, responseMarkerFor(100)) {
+		t.Errorf("comments = %+v, want one successful response", comments)
+	}
+}
+
+func TestMrCommentWorkflowContentValidationFailureDoesNotRetryApply(t *testing.T) {
+	// The model keeps returning content without frontmatter. The workflow
+	// must give up after its bounded re-interpretation, never schedule
+	// applyTicketUpdates, and still answer the comment with the failure.
+	pf := newRefinementFake(t)
+	bad := TicketUpdate{Path: ticket2Path, Content: "no frontmatter at all"}
+	lf := llm.NewFake(
+		interpretReply(ClassificationInline, "Updated the endpoint ticket.", bad),
+		interpretReply(ClassificationInline, "Updated it again.", bad),
+	)
+	env := newTestEnvWithClients(t, pf, lf)
+	env.OnActivity(ApplyTicketUpdatesName, mock.Anything, mock.Anything).
+		Return(ApplyTicketUpdatesResult{}, nil).Maybe()
+
+	env.ExecuteWorkflow(MrCommentWorkflow, commentInput(100, "Please require MFA."))
+
+	err := env.GetWorkflowError()
+	if err == nil || !strings.Contains(err.Error(), "lost the frontmatter block") {
+		t.Errorf("error = %v, want the content validation failure", err)
+	}
+	env.AssertNotCalled(t, ApplyTicketUpdatesName, mock.Anything, mock.Anything)
+	if calls := lf.Calls(); len(calls) != maxCommentInterpretationAttempts {
+		t.Errorf("llm calls = %d, want the bounded %d interpretation attempts",
+			len(calls), maxCommentInterpretationAttempts)
+	}
+	// Nothing was committed, but the MR carries a response explaining why.
+	comments, err := pf.ListMergeRequestComments(t.Context(), mrRepo, mrNumber)
+	if err != nil {
+		t.Fatalf("ListMergeRequestComments: %v", err)
+	}
+	if len(comments) != 1 {
+		t.Fatalf("comments = %d, want the one failure response", len(comments))
+	}
+	for _, want := range []string{
+		responseMarkerFor(100),
+		"could not apply the ticket changes",
+		"lost the frontmatter block",
+	} {
+		if !strings.Contains(comments[0].Body, want) {
+			t.Errorf("failure response misses %q:\n%s", want, comments[0].Body)
+		}
 	}
 }
 
