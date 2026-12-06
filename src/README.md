@@ -510,6 +510,247 @@ temporal workflow start --task-queue minas-tirith-taskimplementation \
 Execution is visible in the Temporal UI (http://localhost:8233 for the dev
 server) or CLI (`temporal workflow list`).
 
+## Lifecycle state
+
+The implementation and refiner agents hand one draft merge request back and
+forth, but each Temporal execution sees only the event that started it. The
+durable answer to "which task commit started this, which work commit is
+current, is a refiner answer pending, is this ready for review?" lives in
+Postgres, in the `internal/worker/lifecycle` package: a versioned
+`lifecycle.State` row per task implementation, its validation, the legal
+transitions, and the store that applies them atomically.
+
+The merge request and its branch stay the work artifact. Its title and
+description are human prose; nothing parses them for state. The database row
+is the source of truth, written only by the agents' activities.
+
+### State model (v1)
+
+`lifecycle.StateVersion` is `1`. A persisted row with any other version is
+refused by `State.Validate` with `ErrUnknownVersion`, never guessed at.
+
+Statuses (`lifecycle.Status`), in life-cycle order:
+
+| Status | Meaning |
+| --- | --- |
+| `implementation_started` | Branch exists; no merge request yet |
+| `awaiting_refiner` | Partial implementation; draft MR carries an open refiner hand-off |
+| `refiner_answer_recorded` | Refiner answered the hand-off; answer commit is on the branch, no resume run yet |
+| `implementation_resumed` | A resume run is acting on a recorded refiner answer |
+| `ready_for_review` | Complete implementation; terminal for the cycle |
+| `terminal_failure` | Non-retryable failure; terminal for the cycle |
+
+A row carries the implementation key (provider, repository, `implement/*`
+branch), the task id and file path, the base branch and the task commit the
+implementation started from, the MR number and URL once submitted, the work
+commits in application order (the last is current), the hand-off comment and
+round number, the latest refiner answer commit and comment id, the status,
+the last update time, and a failure reason for `terminal_failure`.
+`State.Validate` rejects missing required fields and internally inconsistent
+ones (an MR number without a URL, a refiner answer without a hand-off, a
+failure reason outside `terminal_failure`, a status that lacks its required
+MR, work commit, hand-off, or answer). `NewState` builds the initial
+`implementation_started` row.
+
+The legal moves are the declarative transition matrix in `machine.go`; any
+move absent from it is illegal and refused with `ErrIllegalTransition`,
+never coerced. The terminal statuses have no outgoing edge, but their rows
+persist as the cycle's audit trail.
+
+```text
+implementation_started
+        |  (implementation agent, after MR submission)
+        +--> ready_for_review      complete
+        +--> awaiting_refiner      partial (draft MR)
+                  |  (refiner agent answers)
+                  v
+        refiner_answer_recorded
+                  |  (TASK-31 resume run starts)
+                  v
+        implementation_resumed
+                  +--> ready_for_review   resumed implementation completes
+                  +--> awaiting_refiner   still partial; next round
+                  +--> terminal_failure   non-retryable failure
+```
+
+| # | From | To | Writer | When |
+| --- | --- | --- | --- | --- |
+| 1 | `implementation_started` | `ready_for_review` | implementation agent | outcome record after MR submission, complete |
+| 2 | `implementation_started` | `awaiting_refiner` | implementation agent | outcome record after MR submission, partial (draft) |
+| 3 | `awaiting_refiner` | `refiner_answer_recorded` | refiner agent | implementation-draft hand-off answered |
+| 4 | `refiner_answer_recorded` | `implementation_resumed` | TASK-31 | resume run starts for the answered hand-off |
+| 5 | `implementation_resumed` | `ready_for_review` | TASK-31 | resumed implementation completes |
+| 6 | `implementation_resumed` | `awaiting_refiner` | TASK-31 | resumed implementation still partial; next round |
+| 7 | `implementation_resumed` | `terminal_failure` | TASK-31 | terminal, non-retryable failure |
+
+Transitions 1–3 are written by the agents shipped in this repository
+(TASK-32.5, TASK-32.6). Transitions 4–7 are defined in the matrix now and
+are written when TASK-31 lands the resume route. Every `awaiting_refiner`
+write starts a hand-off round and increments `HandOffRound`.
+
+### Source of truth and alternatives
+
+Postgres, owned by the `lifecycle` package, is the state store. The package
+owns the schema and every read and write; the worker's activities are the
+only access path. The store was chosen because:
+
+- **Real transactions.** One transition is one compare-and-swap update plus
+  one audit insert in one transaction, so concurrent writers serialize and a
+  loser gets a clean conflict instead of a lost update.
+- **Durability beyond any execution or artifact.** Rows survive worker
+  restarts, Temporal retention, and the MR's merge or close, which is the
+  audit trail the cycle needs.
+- **Cross-entity queries.** `List` returns a whole repository board, the
+  surface a parent orchestrator reads; per-key stores could only answer
+  point lookups.
+- **No human-edit failure mode.** Nobody hand-edits a database row, and the
+  MR description is no longer a machine artifact.
+- **Multi-replica safe.** Postgres was chosen over SQLite deliberately:
+  running more than one worker is safe, which SQLite's single-replica
+  constraint would forbid.
+
+Rejected alternatives: an **MR description block** (machine state entangled
+with human-editable prose, body parsing, no compare-and-swap; its adoption
+idea survives as the fallback), a **git side-ref** (durable but branch
+clutter, activity-feed noise, and no compare-and-swap), **SQLite on the
+worker** (pins the worker to one replica and host volume), and a **Temporal
+lifecycle workflow** (engine-as-store: readability coupled to execution
+mechanics, retention, and cluster operations, with no cross-entity reads).
+
+### Goose migrations
+
+The schema is defined by the Goose migration set embedded in the worker, not
+by Go DDL. Files live at
+`internal/worker/lifecycle/migrations/NNNNN_<name>.sql`, each with a
+`-- +goose Up` and a `-- +goose Down` section. `00001_initial.sql` creates
+`implementations` (one row per key, status and version checks, the
+`(repository, status)` index `List` uses) and `lifecycle_transitions`
+(append-only audit: one row per applied transition, `from_status = ''` for a
+creation, foreign key to the implementation).
+
+The files are embedded with `//go:embed migrations/*.sql` and applied at
+worker startup by `lifecycle.Migrate` (`goose.Up`) through the same `pgxpool`
+the store uses, bridged with `pgx/v5/stdlib`. Goose keeps its own
+`goose_db_version` ledger, and a Postgres session locker serializes
+concurrent worker startups, so two replicas cannot apply a migration twice.
+A deployed worker therefore carries its schema history and needs no external
+tool or mounted directory.
+
+To add a migration, append the next numbered file (never edit an applied
+one):
+
+```sh
+cd src
+cat > internal/worker/lifecycle/migrations/00002_add_something.sql <<'SQL'
+-- +goose Up
+ALTER TABLE implementations ADD COLUMN ...;
+-- +goose Down
+ALTER TABLE implementations DROP COLUMN ...;
+SQL
+```
+
+It is embedded on the next build and applied at the next worker start. The
+operator path runs the same files and ledger through the `goose` CLI via the
+justfile recipe (the DSN defaults to the dev database):
+
+```sh
+just postgres-migrate            # status
+just postgres-migrate up         # apply pending migrations
+just postgres-migrate down       # roll back one migration
+just postgres-migrate "down-to 0"
+POSTGRES_DSN='postgres://...' just postgres-migrate status
+```
+
+The dev database itself is `just postgres-up`; the worker reads its DSN from
+`POSTGRES_DSN` (see `.env.example`) and refuses to start without it.
+
+### Store API
+
+`lifecycle.NewStore(pool)` wraps one caller-owned `*pgxpool.Pool`. All SQL is
+parameterized; callers never supply SQL. The methods:
+
+- `Create(ctx, StartInput) (State, error)` — insert the initial
+  `implementation_started` row and its first audit row. Idempotent by
+  content: the same start facts return the existing row; different facts are
+  `ErrConflict`.
+- `RecordTransition(ctx, Key, Transition) (State, error)` — validate the move
+  against the matrix and apply it as one compare-and-swap transaction plus
+  audit row. A missing key is `ErrNotFound` (never created implicitly); an
+  illegal move is `ErrIllegalTransition`.
+- `AdoptAndRecord(ctx, Adoption) (State, error)` — the fallback below: adopt
+  a row from merge-request facts when none exists, then apply the
+  transition; behave exactly like `RecordTransition` when a row exists.
+- `Read(ctx, Key) (State, error)` — one row; a corrupt or unknown-version row
+  is refused with the model's validation error.
+- `List(ctx, repository, status) ([]State, error)` — every implementation in
+  a repository, newest update first, optionally narrowed to one status (empty
+  lists all). Corrupt rows are refused, never skipped.
+- `Migrate(ctx, pool) error` — apply the embedded migration set.
+
+The Temporal surface is `lifecycle.Activities` (`NewActivities(store)`), whose
+activity names are `lifecycle.start`, `lifecycle.recordTransition`,
+`lifecycle.adopt`, and `lifecycle.read`. Both agent templates register the
+set on their own task queue, so workflow bodies stay deterministic and all
+database access stays inside activities. `cmd/worker/main.go` opens one pool,
+migrates it, and injects one store into both templates.
+
+### Writers and update points
+
+- **Implementation agent** (`taskimplementation`): after
+  `CreateImplementationBranch` the workflow records `implementation_started`
+  with the branch as key; after `SubmitMergeRequest` it records
+  `ready_for_review` (complete, with the MR) or `awaiting_refiner` (partial,
+  with the MR, work commit, and hand-off comment). The outcome write uses
+  `AdoptAndRecord`, so a lost start write is recovered from the task facts
+  instead of failing the run.
+- **Refiner agent** (`userstoryreview`): after `ApplyTicketUpdates` on the
+  implementation-draft hand-off path and before the response comment, it
+  records `refiner_answer_recorded` with the answer commit and the answered
+  comment id. It uses `AdoptAndRecord`, adopting the `awaiting_refiner` row a
+  pre-store draft MR proves.
+- **TASK-31** (not yet shipped): reads the row to decide a resume (task
+  commit, current work commit, pending answer) and writes
+  `implementation_resumed`, then `ready_for_review`, `awaiting_refiner`, or
+  `terminal_failure` with a reason.
+- **A parent orchestrator** (TASK-33 and beyond): calls `Read` and `List` to
+  see one implementation or a whole board.
+
+### Concurrency and idempotency
+
+Every `RecordTransition`/`AdoptAndRecord` call is one transaction. It reads
+the row `FOR UPDATE`, so writers serialize per key; `State.Apply` validates
+the move and produces the next state; the `UPDATE` compares the row against
+the status and version just read (the compare-and-swap); the audit row is
+inserted in the same transaction. A writer that loses a race sees the
+committed row and either replays harmlessly or fails cleanly with
+`ErrIllegalTransition`/`ErrConflict`; nothing is resolved by overwriting.
+Temporal retries the activity when that happens.
+
+`State.Apply` is idempotent by content: if the row already has the target
+status and every payload value the transition records, it returns the row
+unchanged and writes nothing. Replaying the same transition — a retried
+activity — is therefore a safe no-op. An illegal move in between is never
+coerced. Human edits to the merge request title or description have no
+interaction with the state at all; that is the defined behavior.
+
+### Fallback and adoption
+
+The MR and branch remain the recovery truth of last resort: git holds the
+work and the MR title, branch, and comments identify the task. When a writer
+targets a key with no row — a draft MR created before the store, such as
+`root/Odin!7` (TASK-006), or a lost first write — `AdoptAndRecord` derives
+the state the MR proves (task id from the title, base branch and head branch,
+task commit from the short SHA embedded in the `implement/*` branch, work
+commits, hand-off comment, and any recorded refiner answer), inserts it with
+an audit row, and applies the requested transition on top. A refiner answer
+outweighs an open hand-off, which outweighs a bare start. Adoption never
+creates a second MR, reverts committed work, or overwrites an existing row; a
+concurrent adopter loses the insert to the primary key and applies its
+transition to the winner's row. Facts it cannot prove (an unparseable task
+id, a branch that embeds no short SHA, an inconsistent row) are refused with
+a clear error, never guessed; database errors fail the activity and Temporal
+retries it.
+
 ## Provider client
 
 Agent workflows reach the repository through `internal/provider`: a
@@ -648,6 +889,13 @@ internal/worker         Temporal execution layer: template registry, starter
                         implement/* branch, and the MR opened — a regular MR
                         when complete, a draft MR with a refiner hand-off
                         when partial
+  └─ lifecycle          the durable, versioned state of one task
+                        implementation: the State model and transition
+                        matrix, the Postgres store (compare-and-swap plus
+                        audit), the Goose migration set embedded in the
+                        worker, adoption of merge requests that predate the
+                        store, and the shared Temporal activities both agent
+                        templates register
 ```
 
 Detection goes through the pluggable `source.EventSource` abstraction: the
