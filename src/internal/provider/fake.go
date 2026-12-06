@@ -287,6 +287,30 @@ func (f *Fake) GetMergeRequest(_ context.Context, repo string, number int64) (Me
 	return mr, nil
 }
 
+// UpdateMergeRequest implements Client: it replaces the title and
+// description of an existing merge request in place, so a reused MR stays
+// the same number and head/base.
+func (f *Fake) UpdateMergeRequest(_ context.Context, repo string, number int64, title, description string, draft bool) (MergeRequest, error) {
+	if err := f.op(); err != nil {
+		return MergeRequest{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, ok := f.repos[repo]
+	if !ok {
+		return MergeRequest{}, fmt.Errorf("%w: repository %s", ErrNotFound, repo)
+	}
+	mr, ok := r.mergeRequests[number]
+	if !ok {
+		return MergeRequest{}, fmt.Errorf("%w: merge request %d in %s", ErrNotFound, number, repo)
+	}
+	mr.Title = title
+	mr.Description = description
+	mr.Draft = draft
+	r.mergeRequests[number] = mr
+	return mr, nil
+}
+
 // ListMergeRequestComments implements Client.
 func (f *Fake) ListMergeRequestComments(_ context.Context, repo string, number int64) ([]Comment, error) {
 	if err := f.op(); err != nil {

@@ -15,6 +15,7 @@
 package backlog
 
 import (
+	"fmt"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -24,6 +25,13 @@ import (
 // stories.
 const Dir = "backlog/tasks/"
 
+// AgentCommentMarker prefixes every comment an agent posts on a merge
+// request that the refinement comment loop must never act on. The loop
+// picks up ordinary comments on the agents' draft merge requests; an
+// agent's own outputs (responses, user-input requests) start with this
+// marker so they are declined instead of re-triggering the agents.
+const AgentCommentMarker = "<!-- minas-tirith:"
+
 // Agent branch prefixes: the branches the backlog agents themselves
 // create and commit to. refine/ branches carry the review agent's
 // generated ticket files; implement/ branches carry the implementation
@@ -32,6 +40,30 @@ const (
 	RefinementBranchPrefix     = "refine/"
 	ImplementationBranchPrefix = "implement/"
 )
+
+// RefinerAnswerCommitPrefix prefixes the commit the refinement agent makes
+// when it answers the implementation agent's refiner hand-off on an
+// implement/* draft merge request. Such a commit is the deliberate
+// hand-off back to the implementation agent, unlike an ordinary
+// implementation commit on the same branch; the routing uses the marker
+// to tell them apart.
+const RefinerAnswerCommitPrefix = "Answer refiner hand-off on implementation MR"
+
+// RefinerAnswerCommitMessage is the commit message the refinement agent
+// writes when it answers a draft implementation MR's hand-off. The
+// implementation agent's resume route recognizes the marker and verifies
+// it against the lifecycle state before it acts.
+func RefinerAnswerCommitMessage(mrNumber, commentID int64) string {
+	return fmt.Sprintf("%s !%d (comment %d)", RefinerAnswerCommitPrefix, mrNumber, commentID)
+}
+
+// IsRefinerAnswerCommit reports whether a commit message is the
+// refinement agent's answer to an implementation hand-off. It is the
+// routing marker only: the implementation resume route still checks the
+// lifecycle state before doing any work.
+func IsRefinerAnswerCommit(message string) bool {
+	return strings.HasPrefix(strings.TrimSpace(message), RefinerAnswerCommitPrefix)
+}
 
 // IsAgentBranch reports whether branch is one the backlog agents
 // themselves maintain (refine/* or implement/*). Commits on these

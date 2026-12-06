@@ -71,6 +71,13 @@ func awaitingState(t *testing.T) State {
 	return s
 }
 
+// parkedState returns a partial implementation parked for a user answer:
+// the refiner could not answer the hand-off.
+func parkedState(t *testing.T) State {
+	t.Helper()
+	return mustApply(t, awaitingState(t), applyAt(StatusAwaitingUser))
+}
+
 // answeredState returns an awaiting implementation the refiner answered.
 func answeredState(t *testing.T) State {
 	t.Helper()
@@ -140,6 +147,7 @@ func TestStateJSONRoundTrip(t *testing.T) {
 	states := map[string]State{
 		"started":  mustStart(t),
 		"awaiting": awaitingState(t),
+		"parked":   parkedState(t),
 		"answered": answeredState(t),
 		"resumed":  mustApply(t, answeredState(t), applyAt(StatusImplementationResumed)),
 		"ready": mustApply(t, mustStart(t), Transition{
@@ -240,6 +248,18 @@ func TestValidateRejectsInvalidStates(t *testing.T) {
 			*s = awaitingState(t)
 			s.HandOffCommentID, s.HandOffRound = 0, 0
 		}, ErrInvalidState},
+		{"awaiting user without an mr", func(s *State) {
+			*s = parkedState(t)
+			s.MRNumber, s.MRURL = 0, ""
+		}, ErrInvalidState},
+		{"awaiting user without a work commit", func(s *State) {
+			*s = parkedState(t)
+			s.WorkCommits = nil
+		}, ErrInvalidState},
+		{"awaiting user without a hand-off", func(s *State) {
+			*s = parkedState(t)
+			s.HandOffCommentID, s.HandOffRound = 0, 0
+		}, ErrInvalidState},
 		{"answered without an answer", func(s *State) {
 			*s = answeredState(t)
 			s.RefinerAnswerCommit, s.RefinerAnswerCommentID = "", 0
@@ -286,9 +306,10 @@ func TestValidateRejectsInvalidStates(t *testing.T) {
 func TestTransitionGraph(t *testing.T) {
 	want := map[Status][]Status{
 		StatusImplementationStarted: {StatusReadyForReview, StatusAwaitingRefiner},
-		StatusAwaitingRefiner:       {StatusRefinerAnswerRecorded},
+		StatusAwaitingRefiner:       {StatusRefinerAnswerRecorded, StatusAwaitingUser},
+		StatusAwaitingUser:          {StatusRefinerAnswerRecorded},
 		StatusRefinerAnswerRecorded: {StatusImplementationResumed},
-		StatusImplementationResumed: {StatusReadyForReview, StatusAwaitingRefiner, StatusTerminalFailure},
+		StatusImplementationResumed: {StatusReadyForReview, StatusAwaitingRefiner, StatusAwaitingUser, StatusTerminalFailure},
 		StatusReadyForReview:        nil,
 		StatusTerminalFailure:       nil,
 	}
@@ -374,8 +395,10 @@ func stateInStatus(t *testing.T, status Status) State {
 		return mustStart(t)
 	case StatusAwaitingRefiner:
 		return awaitingState(t)
+	case StatusAwaitingUser:
+		return parkedState(t)
 	case StatusRefinerAnswerRecorded:
-		return answeredState(t)
+		return mustApply(t, parkedState(t), transitionFor(t, StatusRefinerAnswerRecorded))
 	case StatusImplementationResumed:
 		return mustApply(t, answeredState(t), applyAt(StatusImplementationResumed))
 	case StatusReadyForReview:
@@ -481,6 +504,29 @@ func TestApplyHandOffStartsNewRound(t *testing.T) {
 	// The prior answer stays recorded as history.
 	if next.RefinerAnswerCommit != "answer1" {
 		t.Errorf("prior answer commit = %q, want answer1", next.RefinerAnswerCommit)
+	}
+}
+
+func TestApplyParkForUserKeepsRound(t *testing.T) {
+	parked := mustApply(t, awaitingState(t), applyAt(StatusAwaitingUser))
+	if parked.Status != StatusAwaitingUser {
+		t.Fatalf("status = %s, want %s", parked.Status, StatusAwaitingUser)
+	}
+	if parked.HandOffRound != 1 || parked.HandOffCommentID != 70 {
+		t.Errorf("park changed the hand-off: round %d comment %d, want 1/70",
+			parked.HandOffRound, parked.HandOffCommentID)
+	}
+	if parked.Status.Terminal() {
+		t.Error("awaiting_user is terminal, want a resting point that accepts a user answer")
+	}
+
+	// A user answer recorded on the parked MR re-enters the answer flow.
+	answered := mustApply(t, parked, transitionFor(t, StatusRefinerAnswerRecorded))
+	if answered.Status != StatusRefinerAnswerRecorded {
+		t.Fatalf("status = %s, want %s", answered.Status, StatusRefinerAnswerRecorded)
+	}
+	if answered.HandOffRound != 1 {
+		t.Errorf("hand-off round = %d, want 1", answered.HandOffRound)
 	}
 }
 

@@ -176,6 +176,22 @@ func interpretReply(classification, response string, updates ...TicketUpdate) ll
 	return llm.Response{Content: string(b), Model: "test-model"}
 }
 
+// needsUserInputReply returns an interpretation that explicitly asks for a
+// human decision, optionally repeating a task update the workflow must not
+// commit.
+func needsUserInputReply(response string, updates ...TicketUpdate) llm.Response {
+	b, err := json.Marshal(CommentInterpretation{
+		Classification: ClassificationNone,
+		NeedsUserInput: true,
+		Response:       response,
+		Updates:        updates,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return llm.Response{Content: string(b), Model: "test-model"}
+}
+
 // --- Trigger filtering and input (AC1, AC2) ---
 
 func TestMrCommentInputFromEvent(t *testing.T) {
@@ -1987,6 +2003,206 @@ func TestMrCommentWorkflowImplementationHandOffAdoptsMissingState(t *testing.T) 
 	}
 	if ad.Transition.To != lifecycle.StatusRefinerAnswerRecorded {
 		t.Errorf("adoption transition = %s, want %s", ad.Transition.To, lifecycle.StatusRefinerAnswerRecorded)
+	}
+}
+
+// seedParkedImplementation starts a partial implementation and parks it
+// for a user answer, the row a refiner-cannot-answer run leaves behind.
+func seedParkedImplementation(t *testing.T, lc *fakeLifecycle, branch string) lifecycle.Key {
+	t.Helper()
+	key := seedImplementation(t, lc, branch, lifecycle.Transition{
+		To:               lifecycle.StatusAwaitingRefiner,
+		MRNumber:         mrNumber,
+		MRURL:            "http://localhost:3000/" + mrRepo + "/pulls/1",
+		WorkCommits:      []string{"8ef0de217a1823ebe9e4afffe7ff1dce0912f1c0"},
+		HandOffCommentID: 500,
+		At:               time.Now(),
+	})
+	if _, err := lc.RecordTransition(context.Background(), key, lifecycle.Transition{
+		To: lifecycle.StatusAwaitingUser,
+		At: time.Now(),
+	}); err != nil {
+		t.Fatalf("park implementation: %v", err)
+	}
+	return key
+}
+
+// TestMrCommentWorkflowImplementationHandOffParksForUser: a refiner that
+// produces no task update cannot answer the hand-off, so the cycle parks
+// in awaiting_user and asks the user for the decision instead of staying
+// in awaiting_refiner forever.
+func TestMrCommentWorkflowImplementationHandOffParksForUser(t *testing.T) {
+	pf := newImplementationHandOffFake(t)
+	lf := llm.NewFake(interpretReply(ClassificationNone,
+		"I need a product decision: which SMS provider and credentials should the task use?"))
+	lc := newFakeLifecycle()
+	key := seedImplementation(t, lc, implementationBranch, lifecycle.Transition{
+		To:               lifecycle.StatusAwaitingRefiner,
+		MRNumber:         mrNumber,
+		MRURL:            "http://localhost:3000/" + mrRepo + "/pulls/1",
+		WorkCommits:      []string{"8ef0de217a1823ebe9e4afffe7ff1dce0912f1c0"},
+		HandOffCommentID: 500,
+		At:               time.Now(),
+	})
+	env := newTestEnvWithLifecycle(t, pf, lf, lc)
+
+	in := commentInput(500, implementationHandOff)
+	in.MRTitle = implementationMRTitle
+	env.ExecuteWorkflow(MrCommentWorkflow, in)
+
+	var result MrCommentResult
+	if err := env.GetWorkflowResult(&result); err != nil {
+		t.Fatalf("workflow failed: %v", err)
+	}
+	if !result.Processed || !result.ResponsePosted {
+		t.Errorf("result = %+v, want processed with a response", result)
+	}
+	if result.Status != "waiting for user input: the refiner cannot answer the hand-off" {
+		t.Errorf("Status = %q, want the user-input status", result.Status)
+	}
+	if len(result.UpdatedFiles) != 0 || result.CommitSHA != "" {
+		t.Errorf("result = %+v, want nothing committed", result)
+	}
+
+	// AC2: the row left awaiting_refiner for awaiting_user.
+	state, err := lc.Read(t.Context(), key)
+	if err != nil {
+		t.Fatalf("read lifecycle state: %v", err)
+	}
+	if state.Status != lifecycle.StatusAwaitingUser {
+		t.Errorf("status = %s, want %s", state.Status, lifecycle.StatusAwaitingUser)
+	}
+	transitions := lc.transitionsSnapshot()
+	if len(transitions) != 1 || transitions[0].Transition.To != lifecycle.StatusAwaitingUser {
+		t.Errorf("transitions = %+v, want one park transition", transitions)
+	}
+
+	// The response requests the decision on the same MR and is marked so
+	// the comment loop never treats it as a hand-off.
+	comments, err := pf.ListMergeRequestComments(t.Context(), mrRepo, mrNumber)
+	if err != nil {
+		t.Fatalf("ListMergeRequestComments: %v", err)
+	}
+	if len(comments) != 2 {
+		t.Fatalf("comments = %d, want the hand-off and one user-input request", len(comments))
+	}
+	body := comments[1].Body
+	for _, want := range []string{
+		responseMarkerFor(500),
+		"cannot answer this hand-off",
+		"Waiting for your input",
+		"parked until a human decides",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("user-input response misses %q:\n%s", want, body)
+		}
+	}
+
+	// No task update was committed, so no resume run can start.
+	file, err := pf.GetFile(t.Context(), mrRepo, implementationTaskPath, implementationBranch)
+	if err != nil {
+		t.Fatalf("GetFile: %v", err)
+	}
+	if string(file.Content) != ticketFile(30, "Fix the refiner hand-off", implementationTaskBody) {
+		t.Errorf("task was modified without an answer:\n%s", file.Content)
+	}
+}
+
+// TestMrCommentWorkflowImplementationHandOffExplicitUserInput: an
+// interpretation that says it needs user input is parked even when the
+// model also returned a task rewrite; the unanswerable rewrite is never
+// committed and never starts a resume.
+func TestMrCommentWorkflowImplementationHandOffExplicitUserInput(t *testing.T) {
+	pf := newImplementationHandOffFake(t)
+	update := TicketUpdate{
+		Path:          implementationTaskPath,
+		Content:       ticketFile(30, "Fix the refiner hand-off", implementationTaskAnswered),
+		ChangeSummary: "Restated the open question.",
+	}
+	lf := llm.NewFake(needsUserInputReply(
+		"The SMS provider and its credentials must come from the user.", update))
+	lc := newFakeLifecycle()
+	key := seedImplementation(t, lc, implementationBranch, lifecycle.Transition{
+		To:               lifecycle.StatusAwaitingRefiner,
+		MRNumber:         mrNumber,
+		MRURL:            "http://localhost:3000/" + mrRepo + "/pulls/1",
+		WorkCommits:      []string{"8ef0de217a1823ebe9e4afffe7ff1dce0912f1c0"},
+		HandOffCommentID: 500,
+		At:               time.Now(),
+	})
+	env := newTestEnvWithLifecycle(t, pf, lf, lc)
+
+	in := commentInput(500, implementationHandOff)
+	in.MRTitle = implementationMRTitle
+	env.ExecuteWorkflow(MrCommentWorkflow, in)
+
+	var result MrCommentResult
+	if err := env.GetWorkflowResult(&result); err != nil {
+		t.Fatalf("workflow failed: %v", err)
+	}
+	if len(result.UpdatedFiles) != 0 || result.CommitSHA != "" {
+		t.Errorf("result = %+v, want the unanswerable rewrite refused", result)
+	}
+	state, err := lc.Read(t.Context(), key)
+	if err != nil {
+		t.Fatalf("read lifecycle state: %v", err)
+	}
+	if state.Status != lifecycle.StatusAwaitingUser {
+		t.Errorf("status = %s, want %s", state.Status, lifecycle.StatusAwaitingUser)
+	}
+	file, err := pf.GetFile(t.Context(), mrRepo, implementationTaskPath, implementationBranch)
+	if err != nil {
+		t.Fatalf("GetFile: %v", err)
+	}
+	if string(file.Content) != ticketFile(30, "Fix the refiner hand-off", implementationTaskBody) {
+		t.Errorf("unanswerable task rewrite was committed:\n%s", file.Content)
+	}
+}
+
+// TestMrCommentWorkflowUserAnswerResumes: a user answer on a parked draft
+// MR records refiner_answer_recorded from awaiting_user, so the resume
+// route can continue on the same MR without a duplicate.
+func TestMrCommentWorkflowUserAnswerResumes(t *testing.T) {
+	pf := newImplementationHandOffFake(t)
+	update := TicketUpdate{
+		Path:          implementationTaskPath,
+		Content:       ticketFile(30, "Fix the refiner hand-off", implementationTaskAnswered),
+		ChangeSummary: "Recorded the user's decision.",
+	}
+	lf := llm.NewFake(interpretReply(ClassificationSummary,
+		"Recorded your decision in the task.", update))
+	lc := newFakeLifecycle()
+	key := seedParkedImplementation(t, lc, implementationBranch)
+	env := newTestEnvWithLifecycle(t, pf, lf, lc)
+
+	in := commentInput(700, "Use the session provider already configured in the repository; record that in the task.")
+	in.MRTitle = implementationMRTitle
+	env.ExecuteWorkflow(MrCommentWorkflow, in)
+
+	var result MrCommentResult
+	if err := env.GetWorkflowResult(&result); err != nil {
+		t.Fatalf("workflow failed: %v", err)
+	}
+	if result.CommitSHA == "" {
+		t.Fatal("CommitSHA is empty, want the refined task commit")
+	}
+	state, err := lc.Read(t.Context(), key)
+	if err != nil {
+		t.Fatalf("read lifecycle state: %v", err)
+	}
+	if state.Status != lifecycle.StatusRefinerAnswerRecorded {
+		t.Errorf("status = %s, want %s", state.Status, lifecycle.StatusRefinerAnswerRecorded)
+	}
+	if state.RefinerAnswerCommit != result.CommitSHA || state.RefinerAnswerCommentID != 700 {
+		t.Errorf("answer = %q/%d, want %q/700",
+			state.RefinerAnswerCommit, state.RefinerAnswerCommentID, result.CommitSHA)
+	}
+	if state.HandOffRound != 1 || state.HandOffCommentID != 500 {
+		t.Errorf("hand-off = %d/round %d, want 500/round 1", state.HandOffCommentID, state.HandOffRound)
+	}
+	transitions := lc.transitionsSnapshot()
+	if len(transitions) != 2 || transitions[1].Transition.To != lifecycle.StatusRefinerAnswerRecorded {
+		t.Errorf("transitions = %+v, want the park and one answer transition", transitions)
 	}
 }
 

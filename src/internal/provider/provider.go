@@ -188,6 +188,13 @@ type Client interface {
 	// not exist.
 	GetMergeRequest(ctx context.Context, repo string, number int64) (MergeRequest, error)
 
+	// UpdateMergeRequest replaces an existing merge request's title and
+	// description and sets whether it is a draft. It is the provider
+	// capability that makes a draft merge request ready for review, and
+	// it never opens a second merge request. It returns the updated
+	// merge request.
+	UpdateMergeRequest(ctx context.Context, repo string, number int64, title, description string, draft bool) (MergeRequest, error)
+
 	// ListMergeRequestComments returns the comments on a merge request,
 	// oldest first.
 	ListMergeRequestComments(ctx context.Context, repo string, number int64) ([]Comment, error)

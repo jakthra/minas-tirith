@@ -97,6 +97,21 @@ func (t template) routeFromClassification(ev event.Event, classification any) (a
 	if !ok || len(c.TaskPaths) == 0 {
 		return nil, false
 	}
+	// A refiner answer commit on an implement/* draft branch is the
+	// deliberate hand-off back to this agent. It is the only agent-branch
+	// commit that resumes work; every ordinary implementation commit
+	// keeps the InputFromEvent decline below, so the agent never
+	// re-triggers on its own output.
+	if ev.Commit != nil && isImplementationBranch(ev.Commit.Branch) &&
+		backlog.IsRefinerAnswerCommit(ev.Commit.Message) {
+		in, ok := ResumeInputFromEvent(ev)
+		if !ok {
+			return nil, false
+		}
+		input := in.(Input)
+		input.TaskPaths = c.TaskPaths
+		return input, true
+	}
 	in, ok := InputFromEvent(ev)
 	if !ok {
 		return nil, false
@@ -109,6 +124,36 @@ func (t template) routeFromClassification(ev event.Event, classification any) (a
 		return nil, false
 	}
 	return input, true
+}
+
+// ResumeInputFromEvent builds the workflow input for a refiner answer
+// commit on an implement/* branch. The lifecycle state, not the event,
+// supplies the task, base branch, and MR; the workflow verifies the
+// answer against that state before doing any work.
+func ResumeInputFromEvent(ev event.Event) (any, bool) {
+	if ev.Kind != event.KindCommit || ev.Commit == nil {
+		return nil, false
+	}
+	c := ev.Commit
+	if c.SHA == "" || !isImplementationBranch(c.Branch) || !backlog.IsRefinerAnswerCommit(c.Message) {
+		return nil, false
+	}
+	return Input{
+		Provider:   ev.Provider,
+		Project:    ev.Project,
+		Repository: ev.Repository,
+		SHA:        c.SHA,
+		Message:    c.Message,
+		URL:        c.URL,
+		Author:     authorName(c.Author),
+		Added:      c.Added,
+		Removed:    c.Removed,
+		Modified:   c.Modified,
+		Resume: &Resume{
+			ImplementBranch: c.Branch,
+			AnswerCommit:    c.SHA,
+		},
+	}, true
 }
 
 // InputFromEvent builds the workflow input from a dispatched commit event.

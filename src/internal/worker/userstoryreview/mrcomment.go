@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 
 	"minas-tirith/internal/event"
+	"minas-tirith/internal/worker/backlog"
 	"minas-tirith/internal/worker/lifecycle"
 )
 
@@ -70,7 +71,7 @@ const ImplementationDraftTitlePrefix = "Implement (draft) "
 // body carries it, so the agent never picks up its own responses, and
 // findRefinement recognizes earlier responses through the comment id
 // the marker references.
-const AgentResponseMarker = "<!-- minas-tirith: refinement-agent"
+const AgentResponseMarker = backlog.AgentCommentMarker + " refinement-agent"
 
 // Comment classifications: how the agent reads one comment.
 const (
@@ -258,10 +259,12 @@ func IsAgentMergeRequestTitle(title string) bool {
 	return IsRefinementTitle(title) || IsImplementationDraftTitle(title)
 }
 
-// IsAgentResponse reports whether a comment body is (carries) the
-// refinement agent's own response — see AgentResponseMarker.
+// IsAgentResponse reports whether a comment body is (carries) an agent's
+// own comment — see backlog.AgentCommentMarker. Any agent marker is
+// declined, not only the refinement agent's responses: an agent's
+// user-input request must not re-trigger the comment loop either.
 func IsAgentResponse(body string) bool {
-	return strings.HasPrefix(strings.TrimSpace(body), AgentResponseMarker)
+	return strings.HasPrefix(strings.TrimSpace(body), backlog.AgentCommentMarker)
 }
 
 // responseMarkerFor returns the marker line the agent's response to
@@ -472,6 +475,7 @@ func MrCommentProcessorWorkflow(ctx workflow.Context, in MrCommentInput) (MrComm
 	// tickets, so a later comment is interpreted against the content an
 	// earlier comment's commit wrote.
 	var classifications []string
+	parkedForUser := false
 	for _, rc := range found.Comments {
 		// The event's comment may have been a synthetic stand-in (a
 		// review submission): from here on use the comment the activity
@@ -531,6 +535,14 @@ func MrCommentProcessorWorkflow(ctx workflow.Context, in MrCommentInput) (MrComm
 				return result, fmt.Errorf("interpret comment %d: %w", rc.ID, err)
 			}
 
+			// An explicit request for a human decision is final: never
+			// retry or commit a task rewrite the refiner cannot stand
+			// behind. Parking below is driven by the empty update set.
+			if found.IsImplementationDraft && interpretation.NeedsUserInput {
+				updates = nil
+				break
+			}
+
 			// Deterministic validation before anything is committed: the
 			// interpretation may only rewrite ticket files the MR carries,
 			// and a comment with a reported inline position on one of those
@@ -562,6 +574,33 @@ func MrCommentProcessorWorkflow(ctx workflow.Context, in MrCommentInput) (MrComm
 			MRNumber:         in.MRNumber,
 			RefinementBranch: found.RefinementBranch,
 			BaseBranch:       found.BaseBranch,
+		}
+		if found.IsImplementationDraft && (interpretation.NeedsUserInput || len(updates) == 0) {
+			// The refiner cannot answer this hand-off: it either said so
+			// explicitly or produced no task change. Forcing an empty
+			// update would leave the row awaiting_refiner forever, so park
+			// the implementation for a human decision on the same MR. No
+			// answer commit is made, so no resume run starts; a user
+			// answer here re-enters the refiner flow.
+			if err := recordUserInputNeeded(ctx, in, found, rc.ID); err != nil {
+				return result, err
+			}
+			var posted PostResponseCommentResult
+			if err := workflow.ExecuteActivity(ctx, PostResponseCommentName, PostResponseCommentInput{
+				Repository: in.Repository,
+				MRNumber:   in.MRNumber,
+				Body:       buildUserInputResponse(commentIn, interpretation),
+			}).Get(ctx, &posted); err != nil {
+				return result, fmt.Errorf("post user-input request on mr %d: %w", in.MRNumber, err)
+			}
+			result.ProcessedComments = append(result.ProcessedComments, rc.ID)
+			result.Classification = interpretation.Classification
+			classifications = append(classifications, interpretation.Classification)
+			parkedForUser = true
+			logger.Info("implementation hand-off parked for user input",
+				"repository", in.Repository, "mr", in.MRNumber, "comment", rc.ID,
+				"needs_user_input", interpretation.NeedsUserInput)
+			continue
 		}
 		if len(updates) > 0 {
 			// Commit the updated tickets to the merge request's branch —
@@ -626,7 +665,58 @@ func MrCommentProcessorWorkflow(ctx workflow.Context, in MrCommentInput) (MrComm
 	result.Processed = true
 	result.ResponsePosted = true
 	result.Status = runStatus(classifications, len(result.UpdatedFiles), found.IsImplementationDraft)
+	if parkedForUser && len(result.UpdatedFiles) == 0 {
+		result.Status = "waiting for user input: the refiner cannot answer the hand-off"
+	}
 	return result, nil
+}
+
+// recordUserInputNeeded parks a draft implementation for a human
+// decision: the refiner could not answer the hand-off, so the lifecycle
+// moves from awaiting_refiner (or an already-parked awaiting_user) to
+// awaiting_user. No answer commit is made and no resume run starts. A
+// user answer on the same merge request re-enters the refiner flow and
+// moves the state to refiner_answer_recorded.
+//
+// A pre-store draft MR has no row; adoption derives the awaiting_refiner
+// state the merge request proves, using the hand-off comment being
+// processed and the task commit embedded in the branch as the work the
+// branch carries, then applies the park transition. An existing row is
+// never overwritten.
+func recordUserInputNeeded(ctx workflow.Context, in MrCommentInput, found FindRefinementOutput, commentID int64) error {
+	key := lifecycle.Key{
+		Provider:        in.Provider,
+		Repository:      in.Repository,
+		ImplementBranch: found.RefinementBranch,
+	}
+	taskID := implementationTaskIDText(in.MRTitle)
+	if taskID == "" {
+		return fmt.Errorf("park %s for user input: merge request title %q carries no task id", key, in.MRTitle)
+	}
+	if len(found.TaskPaths) == 0 {
+		return fmt.Errorf("park %s for user input: merge request carries no task file", key)
+	}
+	var state lifecycle.State
+	if err := workflow.ExecuteActivity(ctx, lifecycle.AdoptName, lifecycle.Adoption{
+		Facts: lifecycle.AdoptionFacts{
+			Key:              key,
+			TaskID:           taskID,
+			TaskPath:         found.TaskPaths[0],
+			BaseBranch:       found.BaseBranch,
+			MRNumber:         in.MRNumber,
+			MRURL:            found.MRURL,
+			HandOffCommentID: commentID,
+			HandOffRound:     1,
+			At:               workflow.Now(ctx),
+		},
+		Transition: lifecycle.Transition{
+			To: lifecycle.StatusAwaitingUser,
+			At: workflow.Now(ctx),
+		},
+	}).Get(ctx, &state); err != nil {
+		return fmt.Errorf("park %s for user input: %w", key, err)
+	}
+	return nil
 }
 
 // recordRefinerAnswer records that the refiner answered a draft
@@ -680,6 +770,31 @@ func recordRefinerAnswer(ctx workflow.Context, in MrCommentInput, found FindRefi
 		return fmt.Errorf("record refiner answer for %s: %w", key, err)
 	}
 	return nil
+}
+
+// buildUserInputResponse composes the answer posted when the refiner
+// cannot answer an implementation hand-off: the marker line (so the loop
+// declines the agent's own comment), the model's explanation, and an
+// explicit request for the human decision the cycle is parked on. The
+// implementation stays on the same merge request and resumes after the
+// user answers here.
+func buildUserInputResponse(in MrCommentInput, interpretation CommentInterpretation) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\n\n", responseMarkerFor(in.CommentID))
+
+	intro := "Thanks for the hand-off."
+	if in.CommentAuthor != "" {
+		intro = fmt.Sprintf("Thanks for the hand-off, **@%s**.", in.CommentAuthor)
+	}
+	fmt.Fprintf(&b, "%s I cannot answer this hand-off from the task and repository alone.\n\n", intro)
+	if strings.TrimSpace(interpretation.Response) != "" {
+		fmt.Fprintf(&b, "%s\n\n", strings.TrimSpace(interpretation.Response))
+	}
+	b.WriteString("## Waiting for your input\n\n")
+	b.WriteString("This implementation is parked until a human decides. Please reply on this merge request with the answer " +
+		"(for example the external service contract, credentials location, or product choice). " +
+		"Your answer is refined into the task and the implementation resumes on this same branch and merge request.\n")
+	return b.String()
 }
 
 // maxCommentInterpretationAttempts bounds how often one comment is

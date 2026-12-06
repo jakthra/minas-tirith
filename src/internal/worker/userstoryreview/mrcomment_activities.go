@@ -514,6 +514,12 @@ type CommentInterpretation struct {
 	// Classification is how the comment was read: inline, summary, or
 	// none (see the Classification* constants).
 	Classification string `json:"classification"`
+	// NeedsUserInput reports that the comment asks for a decision the
+	// refiner cannot make from the task and repository alone (an
+	// external service contract, credentials, or a product choice). On
+	// an implementation hand-off it parks the cycle for a human instead
+	// of forcing a task update.
+	NeedsUserInput bool `json:"needs_user_input,omitempty"`
 	// Response is the prose acknowledging the comment, included in the
 	// comment the agent posts on the merge request.
 	Response string `json:"response"`
@@ -545,9 +551,9 @@ You receive one user comment and the merge request's current tickets (backlog.md
 When the tickets need changes, return the full updated content of every changed ticket file. The content must be the ticket file itself: it must start with the YAML frontmatter line "---". Do not repeat the "### <path>" listing heading or the ticket path in the content. Preserve the YAML frontmatter block exactly except the updated_date line, keep the markdown sections (## Context, ## What needs to happen, ## Acceptance Criteria) and the backlog.md task format, and apply the user's feedback. Do not create, rename, or delete ticket files: update the existing ones only. When the comment references tickets, identify them by their file path and the TASK-id in their frontmatter.
 
 Respond with a single JSON object:
-{"classification": "inline" | "summary" | "none", "updates": [{"path": "...", "content": "...", "change_summary": "one sentence"}], "response": "acknowledging prose for the user, in markdown"}
+{"classification": "inline" | "summary" | "none", "needs_user_input": false, "updates": [{"path": "...", "content": "...", "change_summary": "one sentence"}], "response": "acknowledging prose for the user, in markdown"}
 
-Use an empty updates array when no ticket needs changes. The response must acknowledge the comment and state what was changed and why; write it to the user. When the classification is none, answer or acknowledge the comment in the response without changing any ticket.`
+Use an empty updates array when no ticket needs changes. The response must acknowledge the comment and state what was changed and why; write it to the user. When the classification is none, answer or acknowledge the comment in the response without changing any ticket. Set needs_user_input to true (with no updates) only when the comment asks for a decision you cannot make from the tickets and repository alone, such as an external service contract or credentials; the response must then state exactly what the user must decide.`
 
 // implementationHandoffSystem is the system prompt for interpreting the
 // implementation agent's refiner hand-off on a draft merge request: the
@@ -565,9 +571,9 @@ Read the hand-off and decide what the task needs:
 When the task needs changes, return the full updated content of the task file. The content must be the task file itself: it must start with the YAML frontmatter line "---". Do not repeat the "### <path>" listing heading or the task path in the content. Preserve the YAML frontmatter block exactly except the updated_date line, keep the markdown sections (## Context, ## What needs to happen, ## Acceptance Criteria) and the backlog.md task format, and answer the open questions in the task body so the implementation can be completed. Do not create, rename, or delete files: update the existing task only.
 
 Respond with a single JSON object:
-{"classification": "inline" | "summary" | "none", "updates": [{"path": "...", "content": "...", "change_summary": "one sentence"}], "response": "acknowledging prose for the user, in markdown"}
+{"classification": "inline" | "summary" | "none", "needs_user_input": false, "updates": [{"path": "...", "content": "...", "change_summary": "one sentence"}], "response": "acknowledging prose for the user, in markdown"}
 
-Use an empty updates array when no task needs changes. The response must state what you refined and why. When the classification is none, answer or acknowledge the hand-off in the response without changing the task.`
+Use an empty updates array when no task needs changes. The response must state what you refined and why. When the classification is none, answer or acknowledge the hand-off in the response without changing the task. Set needs_user_input to true (with no updates) when you cannot answer the hand-off from the task and repository alone: the question needs a product decision or facts only the user or a human can supply (an external service contract, credentials, or an infrastructure choice). Do not force a task update that merely restates the open question; the response must then state exactly what decision the user must make.`
 
 // InterpretComment reads one merge request comment with the LLM and
 // produces the ticket updates and response prose it asks for. It runs
@@ -718,7 +724,7 @@ func (a *Activities) ApplyTicketUpdates(ctx context.Context, in ApplyTicketUpdat
 
 	message := fmt.Sprintf("Process feedback on refinement MR !%d (comment %d)", in.MRNumber, in.CommentID)
 	if in.Implementation {
-		message = fmt.Sprintf("Answer refiner hand-off on implementation MR !%d (comment %d)", in.MRNumber, in.CommentID)
+		message = backlog.RefinerAnswerCommitMessage(in.MRNumber, in.CommentID)
 	}
 	commit, err := a.provider.Commit(ctx, in.Repository, in.Branch, message, changes)
 	if err != nil {

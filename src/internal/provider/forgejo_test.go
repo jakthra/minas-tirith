@@ -539,6 +539,34 @@ func TestForgejoClientMergeRequests(t *testing.T) {
 			t.Errorf("error = %v, want ErrNotFound", err)
 		}
 	})
+
+	t.Run("update marks ready", func(t *testing.T) {
+		updated := pull(false)
+		updated["title"] = "Implement TASK-031: Resume implementation"
+		updated["body"] = "The implementation is complete."
+		c, rec := newTestForgejo(t, func(w http.ResponseWriter, r *http.Request) {
+			respondJSON(w, http.StatusOK, updated)
+		})
+		mr, err := c.UpdateMergeRequest(context.Background(), "root/test", 7,
+			"Implement TASK-031: Resume implementation", "The implementation is complete.", false)
+		if err != nil {
+			t.Fatalf("UpdateMergeRequest: %v", err)
+		}
+		if mr.Title != "Implement TASK-031: Resume implementation" || mr.Description != "The implementation is complete." || mr.Draft {
+			t.Errorf("mr = %+v, want the updated ready merge request", mr)
+		}
+		got := rec.last()
+		if got.Method != http.MethodPatch || got.Path != "/api/v1/repos/root/test/pulls/7" {
+			t.Errorf("request = %s %s, want PATCH pulls/7", got.Method, got.Path)
+		}
+		var body editPullRequestRequest
+		if err := json.Unmarshal([]byte(got.Body), &body); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		if body.Title != "Implement TASK-031: Resume implementation" || body.Body != "The implementation is complete." {
+			t.Errorf("body = %+v, want the updated title and description", body)
+		}
+	})
 }
 
 func TestForgejoClientMergeRequestComments(t *testing.T) {

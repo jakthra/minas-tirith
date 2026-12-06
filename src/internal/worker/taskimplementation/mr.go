@@ -3,6 +3,9 @@ package taskimplementation
 import (
 	"fmt"
 	"strings"
+
+	"minas-tirith/internal/worker/backlog"
+	"minas-tirith/internal/worker/lifecycle"
 )
 
 // This file holds the implementation agent's merge request: the title and
@@ -40,6 +43,11 @@ type MergeRequestContent struct {
 	// "http://localhost:3000"), used to link the task file. Empty when
 	// unknown; the description then names the path without a link.
 	ProviderURL string
+	// HandOffToUser asks a human for the decision instead of tagging the
+	// refiner: the cycle spent its refiner hand-off rounds. The MR text
+	// and comment name the open questions and request a user answer on
+	// the same merge request.
+	HandOffToUser bool
 }
 
 // buildMergeRequestTitle returns the MR title: the task id and title,
@@ -125,16 +133,24 @@ func buildMergeRequestDescription(c MergeRequestContent) string {
 	}
 
 	if !impl.Complete {
-		fmt.Fprintf(&b, "\n%s, please refine this task with the open questions above; "+
-			"your answer is applied to this merge request's branch.\n", RefinerAgentHandle)
+		if c.HandOffToUser {
+			fmt.Fprintf(&b, "\nA human decision is needed: please answer the open questions above on this merge request. "+
+				"Your answer is refined into the task and the implementation resumes on this branch.\n")
+		} else {
+			fmt.Fprintf(&b, "\n%s, please refine this task with the open questions above; "+
+				"your answer is applied to this merge request's branch.\n", RefinerAgentHandle)
+		}
 	}
 	return b.String()
 }
 
 // buildRefinerHandOff returns the comment that hands a partial
 // implementation to the refiner agent: the tag that starts a refinement
-// round, the reason, and the open questions. It is empty for a complete
-// implementation, which never involves the refiner.
+// round, the reason, and the open questions. When the hand-off bound is
+// spent it asks the user instead of the refiner, and carries an agent
+// comment marker so the comment loop never treats the request itself as
+// a hand-off. It is empty for a complete implementation, which never
+// involves the refiner.
 func buildRefinerHandOff(c MergeRequestContent) string {
 	impl := c.Implementation
 	if impl.Complete {
@@ -146,8 +162,14 @@ func buildRefinerHandOff(c MergeRequestContent) string {
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s: the implementation agent could not fulfill **%s** and opened this draft merge request.\n\n",
-		RefinerAgentHandle, id)
+	if c.HandOffToUser {
+		fmt.Fprintf(&b, "%s user-input-request -->\n\n", backlog.AgentCommentMarker)
+		fmt.Fprintf(&b, "A human decision is needed for **%s**: the refiner could not settle this hand-off "+
+			"within %d rounds.\n\n", id, lifecycle.MaxHandOffRounds)
+	} else {
+		fmt.Fprintf(&b, "%s: the implementation agent could not fulfill **%s** and opened this draft merge request.\n\n",
+			RefinerAgentHandle, id)
+	}
 	reason := strings.TrimSpace(impl.Reason)
 	if reason != "" {
 		fmt.Fprintf(&b, "Reason: %s\n\n", reason)
@@ -159,7 +181,12 @@ func buildRefinerHandOff(c MergeRequestContent) string {
 		}
 		b.WriteString("\n")
 	}
-	b.WriteString("Please refine the task with these questions answered, so the implementation can be completed on this branch.")
+	if c.HandOffToUser {
+		b.WriteString("Please answer these questions on this merge request. " +
+			"Your answer is refined into the task and the implementation resumes on this branch.")
+	} else {
+		b.WriteString("Please refine the task with these questions answered, so the implementation can be completed on this branch.")
+	}
 	return b.String()
 }
 

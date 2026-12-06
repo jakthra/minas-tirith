@@ -7,6 +7,7 @@ import (
 
 	"go.temporal.io/sdk/activity"
 
+	"minas-tirith/internal/provider"
 	"minas-tirith/internal/worker/backlog"
 )
 
@@ -26,6 +27,10 @@ type SubmitMergeRequestInput struct {
 	Implementation TaskImplementation `json:"implementation"`
 	// Base is the branch the task commit landed on: the MR's target.
 	Base string `json:"base"`
+	// MRNumber, when set, updates that existing merge request instead
+	// of opening a new one. A resumed implementation never creates a
+	// duplicate MR.
+	MRNumber int64 `json:"mr_number,omitempty"`
 	// CommitSHA, CommitMessage, and CommitAuthor describe the triggering
 	// commit, for the MR description.
 	CommitSHA     string `json:"commit_sha"`
@@ -34,6 +39,12 @@ type SubmitMergeRequestInput struct {
 	// ProviderURL is the provider's web base URL, used to link the task
 	// file in the description. Optional.
 	ProviderURL string `json:"provider_url,omitempty"`
+	// HandOffToUser, on a still-partial resumed implementation that has
+	// spent its refiner hand-off rounds, asks the user for the decision
+	// instead of tagging the refiner again. The MR is updated in place
+	// and a user-input comment is posted; the lifecycle then parks in
+	// awaiting_user.
+	HandOffToUser bool `json:"hand_off_to_user,omitempty"`
 }
 
 // SubmitMergeRequestResult identifies the merge request the activity
@@ -89,6 +100,7 @@ func (a *Activities) SubmitMergeRequest(ctx context.Context, in SubmitMergeReque
 		CommitMessage:  in.CommitMessage,
 		CommitAuthor:   in.CommitAuthor,
 		ProviderURL:    in.ProviderURL,
+		HandOffToUser:  in.HandOffToUser,
 	}
 	draft := !impl.Complete
 	if activity.IsActivity(ctx) {
@@ -97,24 +109,52 @@ func (a *Activities) SubmitMergeRequest(ctx context.Context, in SubmitMergeReque
 		if draft {
 			outcome = "partial"
 		}
-		logger.Info("opening implementation merge request",
-			"repository", in.Repository, "task", impl.TaskID,
+		action := "opening"
+		if in.MRNumber > 0 {
+			action = "updating"
+		}
+		logger.Info(action+" implementation merge request",
+			"repository", in.Repository, "task", impl.TaskID, "mr_number", in.MRNumber,
 			"head", impl.Branch, "base", in.Base, "outcome", outcome, "draft", draft)
 	}
 
-	mr, err := a.provider.CreateMergeRequest(ctx, in.Repository,
-		buildMergeRequestTitle(content), buildMergeRequestDescription(content),
-		impl.Branch, in.Base, draft)
-	if err != nil {
-		return SubmitMergeRequestResult{}, fmt.Errorf("open merge request %s -> %s in %s: %w",
-			impl.Branch, in.Base, in.Repository, err)
+	title := buildMergeRequestTitle(content)
+	description := buildMergeRequestDescription(content)
+	var mr provider.MergeRequest
+	var err error
+	if in.MRNumber > 0 {
+		// A resumed implementation updates the draft MR it already has:
+		// same number, head, and base. The title drops the draft marker
+		// and the description carries the current outcome/questions.
+		existing, getErr := a.provider.GetMergeRequest(ctx, in.Repository, in.MRNumber)
+		if getErr != nil {
+			return SubmitMergeRequestResult{}, fmt.Errorf("read merge request %d in %s: %w",
+				in.MRNumber, in.Repository, getErr)
+		}
+		if existing.Head != impl.Branch || existing.Base != in.Base {
+			return SubmitMergeRequestResult{}, fmt.Errorf(
+				"reuse merge request %d in %s: it is %s -> %s, not %s -> %s",
+				in.MRNumber, in.Repository, existing.Head, existing.Base, impl.Branch, in.Base)
+		}
+		mr, err = a.provider.UpdateMergeRequest(ctx, in.Repository, in.MRNumber, title, description, draft)
+		if err != nil {
+			return SubmitMergeRequestResult{}, fmt.Errorf("update merge request %d in %s: %w",
+				in.MRNumber, in.Repository, err)
+		}
+	} else {
+		mr, err = a.provider.CreateMergeRequest(ctx, in.Repository, title, description,
+			impl.Branch, in.Base, draft)
+		if err != nil {
+			return SubmitMergeRequestResult{}, fmt.Errorf("open merge request %s -> %s in %s: %w",
+				impl.Branch, in.Base, in.Repository, err)
+		}
 	}
 
 	result := SubmitMergeRequestResult{
 		Number: mr.Number,
 		Title:  mr.Title,
 		URL:    mr.URL,
-		Draft:  mr.Draft,
+		Draft:  draft,
 	}
 
 	// The refiner hand-off: a partial implementation is routed back to

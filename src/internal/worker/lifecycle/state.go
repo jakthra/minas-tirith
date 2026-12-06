@@ -26,6 +26,13 @@ import (
 // guessed at: the store must migrate it explicitly.
 const StateVersion = 1
 
+// MaxHandOffRounds bounds how many refiner hand-off rounds one
+// implementation may start. A resumed implementation that is still
+// partial after this many rounds would otherwise hand the same merge
+// request back to the refiner forever; the resume route parks it for a
+// human decision instead (StatusAwaitingUser).
+const MaxHandOffRounds = 3
+
 // Status is one point in a task implementation's life cycle.
 type Status string
 
@@ -36,6 +43,11 @@ const (
 	// StatusAwaitingRefiner is a partial implementation whose draft merge
 	// request has an open refiner hand-off.
 	StatusAwaitingRefiner Status = "awaiting_refiner"
+	// StatusAwaitingUser is a partial implementation parked for a human
+	// decision: the refiner could not answer the hand-off, or the cycle
+	// reached its hand-off bound. A user answer on the same merge request
+	// moves it back into the refiner-answer flow. It is not terminal.
+	StatusAwaitingUser Status = "awaiting_user"
 	// StatusRefinerAnswerRecorded is an awaiting implementation the
 	// refiner has answered; the answer commit is on the branch and no
 	// resume run has started yet.
@@ -56,6 +68,7 @@ const (
 var AllStatuses = []Status{
 	StatusImplementationStarted,
 	StatusAwaitingRefiner,
+	StatusAwaitingUser,
 	StatusRefinerAnswerRecorded,
 	StatusImplementationResumed,
 	StatusReadyForReview,
@@ -289,6 +302,19 @@ func (s State) Validate() error {
 			return fmt.Errorf("%w: %s must not carry a refiner answer", ErrInvalidState, StatusImplementationStarted)
 		}
 	case StatusAwaitingRefiner:
+		if err := s.requireMergeRequest(); err != nil {
+			return err
+		}
+		if len(s.WorkCommits) == 0 {
+			return fmt.Errorf("%w: %s requires a work commit", ErrInvalidState, s.Status)
+		}
+		if s.HandOffCommentID == 0 {
+			return fmt.Errorf("%w: %s requires a hand-off comment", ErrInvalidState, s.Status)
+		}
+	case StatusAwaitingUser:
+		// Parked for a human decision: the draft MR, its hand-off (the
+		// question the refiner could not answer), and the work commits
+		// it carries are all still required.
 		if err := s.requireMergeRequest(); err != nil {
 			return err
 		}

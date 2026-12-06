@@ -149,6 +149,7 @@ func TestRouteFromClassification(t *testing.T) {
 		event          event.Event
 		classification any
 		want           bool
+		wantResume     bool
 		wantTasks      []string
 	}{
 		{
@@ -185,14 +186,28 @@ func TestRouteFromClassification(t *testing.T) {
 			want:           false,
 		},
 		{
-			name: "commit on the agent's implementation branch is declined",
+			name: "ordinary commit on the agent's implementation branch is declined",
 			event: func() event.Event {
 				ev := commitEvent([]string{taskPath}, nil)
 				ev.Commit.Branch = ImplementationBranchPrefix + "task-019-8ef0de217a18"
+				ev.Commit.Message = "Implement TASK-019: Implement login"
 				return ev
 			}(),
 			classification: &backlog.Classification{TaskPaths: []string{taskPath}},
 			want:           false,
+		},
+		{
+			name: "the refiner's answer commit on an implementation branch resumes",
+			event: func() event.Event {
+				ev := commitEvent([]string{taskPath}, nil)
+				ev.Commit.Branch = ImplementationBranchPrefix + "task-019-8ef0de217a18"
+				ev.Commit.Message = backlog.RefinerAnswerCommitMessage(7, 70)
+				return ev
+			}(),
+			classification: &backlog.Classification{TaskPaths: []string{taskPath}},
+			want:           true,
+			wantResume:     true,
+			wantTasks:      []string{taskPath},
 		},
 		{
 			name: "commit on the review agent's refinement branch is declined too",
@@ -247,12 +262,27 @@ func TestRouteFromClassification(t *testing.T) {
 			if !ok {
 				return
 			}
-			// The input carries everything needed to act on the task.
-			if in.Repository != repo || in.Branch != tt.event.Commit.Branch || in.SHA != commitSHA {
-				t.Errorf("input context = (%q, %q, %q)", in.Repository, in.Branch, in.SHA)
+			// The input carries everything needed to act on the task. A
+			// resume reads its base branch from the lifecycle state, so
+			// it carries no event branch.
+			wantBranch := tt.event.Commit.Branch
+			if tt.wantResume {
+				wantBranch = ""
+			}
+			if in.Repository != repo || in.Branch != wantBranch || in.SHA != commitSHA {
+				t.Errorf("input context = (%q, %q, %q), want branch %q", in.Repository, in.Branch, in.SHA, wantBranch)
 			}
 			if strings.Join(in.TaskPaths, ",") != strings.Join(tt.wantTasks, ",") {
 				t.Errorf("task paths = %v, want %v", in.TaskPaths, tt.wantTasks)
+			}
+			if (in.Resume != nil) != tt.wantResume {
+				t.Errorf("resume = %+v, want resume=%v", in.Resume, tt.wantResume)
+			}
+			if in.Resume != nil {
+				if in.Resume.AnswerCommit != tt.event.Commit.SHA ||
+					in.Resume.ImplementBranch != tt.event.Commit.Branch {
+					t.Errorf("resume = %+v, want %s on %s", in.Resume, tt.event.Commit.SHA, tt.event.Commit.Branch)
+				}
 			}
 			if err := in.Validate(); err != nil {
 				t.Errorf("Validate() = %v", err)

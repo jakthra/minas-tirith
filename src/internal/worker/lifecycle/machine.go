@@ -17,7 +17,14 @@ var transitions = map[Status][]Status{
 		StatusAwaitingRefiner, // partial (draft) implementation
 	},
 	// 3: the refiner agent answers the implementation-draft hand-off.
+	// 3b: the refiner cannot answer it, so the cycle parks for a human.
 	StatusAwaitingRefiner: {
+		StatusRefinerAnswerRecorded,
+		StatusAwaitingUser,
+	},
+	// 3c: a user answer on the parked merge request is refined and
+	// recorded as the answer that resumes the implementation.
+	StatusAwaitingUser: {
 		StatusRefinerAnswerRecorded,
 	},
 	// 4: TASK-31's resume run starts for the answered hand-off.
@@ -25,10 +32,12 @@ var transitions = map[Status][]Status{
 		StatusImplementationResumed,
 	},
 	// 5-7: the resumed implementation completes, asks a further
-	// question, or fails terminally.
+	// question, or fails terminally. Beyond MaxHandOffRounds it parks
+	// for a human instead of starting another refiner round.
 	StatusImplementationResumed: {
 		StatusReadyForReview,
 		StatusAwaitingRefiner,
+		StatusAwaitingUser,
 		StatusTerminalFailure,
 	},
 	// Terminal statuses allow no further transition.

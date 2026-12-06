@@ -27,6 +27,7 @@ import (
 	"minas-tirith/internal/llm"
 	"minas-tirith/internal/provider"
 	"minas-tirith/internal/worker/backlog"
+	"minas-tirith/internal/worker/lifecycle"
 )
 
 // WorkflowName is the Temporal workflow type name for the task
@@ -104,16 +105,44 @@ type Input struct {
 	// request description. Optional; the description names the task path
 	// without a link when it is empty.
 	ProviderURL string `json:"provider_url,omitempty"`
+	// Resume, when set, makes this a resumed implementation: the commit
+	// is the refinement agent's answer on an existing implement/* draft
+	// MR branch, not a new task commit. The workflow reads the lifecycle
+	// state and continues on the existing branch and merge request.
+	Resume *Resume `json:"resume,omitempty"`
+}
+
+// Resume identifies a resumed implementation round: the refiner answered
+// the implementation agent's hand-off by committing the refined task to
+// the draft MR's branch.
+type Resume struct {
+	// ImplementBranch is the existing implement/* branch carrying the
+	// draft merge request.
+	ImplementBranch string `json:"implement_branch"`
+	// AnswerCommit is the refiner's answer commit: the commit whose
+	// lifecycle state says this answer may be resumed.
+	AnswerCommit string `json:"answer_commit"`
 }
 
 // Validate reports whether the payload identifies an implementable
-// commit: a repository, a commit SHA, and at least one task file.
+// commit: a repository, a commit SHA, and at least one task file. A
+// resume identifies its task through the lifecycle state instead of the
+// commit's changed paths.
 func (in Input) Validate() error {
 	if strings.TrimSpace(in.SHA) == "" {
 		return errors.New("commit sha is required")
 	}
 	if strings.TrimSpace(in.Repository) == "" {
 		return errors.New("repository is required")
+	}
+	if in.Resume != nil {
+		if !isImplementationBranch(in.Resume.ImplementBranch) {
+			return fmt.Errorf("resume branch %q is not an implementation branch", in.Resume.ImplementBranch)
+		}
+		if strings.TrimSpace(in.Resume.AnswerCommit) == "" {
+			return errors.New("resume answer commit is required")
+		}
+		return nil
 	}
 	if len(in.TaskPaths) == 0 {
 		return errors.New("task paths are required")
@@ -126,6 +155,9 @@ type Result struct {
 	// Implemented is true when the workflow completed: the commit was
 	// inspected for task files.
 	Implemented bool `json:"implemented"`
+	// Resumed reports that this run continued an existing draft merge
+	// request after the refiner answered its hand-off.
+	Resumed bool `json:"resumed,omitempty"`
 	// Status summarizes what the run did.
 	Status string `json:"status"`
 	// TaskPaths lists the backlog task files the commit added and the
@@ -222,7 +254,23 @@ func TaskImplementationWorkflow(ctx workflow.Context, in Input) (Result, error) 
 	logger := workflow.GetLogger(ctx)
 	logger.Info("task implementation started",
 		"repository", in.Repository, "branch", in.Branch,
-		"sha", ShortSHA(in.SHA), "task_paths", in.TaskPaths)
+		"sha", ShortSHA(in.SHA), "task_paths", in.TaskPaths,
+		"resume", in.Resume != nil)
+
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout:    10 * time.Minute,
+		ScheduleToCloseTimeout: 30 * time.Minute,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    10 * time.Second,
+			BackoffCoefficient: 2.0,
+			MaximumInterval:    5 * time.Minute,
+			MaximumAttempts:    5,
+		},
+	})
+
+	if in.Resume != nil {
+		return resumeImplementation(ctx, in)
+	}
 
 	// Re-check the routing decision the workflow started with: the shared
 	// backlog classification supplies the commit's task files, and this
@@ -242,20 +290,9 @@ func TaskImplementationWorkflow(ctx workflow.Context, in Input) (Result, error) 
 		return Result{Implemented: true, Status: reason}, nil
 	}
 
-	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-		StartToCloseTimeout:    10 * time.Minute,
-		ScheduleToCloseTimeout: 30 * time.Minute,
-		RetryPolicy: &temporal.RetryPolicy{
-			InitialInterval:    10 * time.Second,
-			BackoffCoefficient: 2.0,
-			MaximumInterval:    5 * time.Minute,
-			MaximumAttempts:    5,
-		},
-	})
-
 	var implementations []TaskImplementation
 	for _, path := range taskPaths {
-		impl, err := implementTask(ctx, in, path)
+		impl, err := implementTask(ctx, in, implementationRun{Path: path, Ref: in.SHA})
 		if err != nil {
 			return Result{}, err
 		}
@@ -272,7 +309,7 @@ func TaskImplementationWorkflow(ctx workflow.Context, in Input) (Result, error) 
 		if impl.Complete {
 			complete++
 		}
-		submission, err := submitImplementation(ctx, in, *impl)
+		submission, err := submitImplementation(ctx, in, *impl, 0, in.Branch, false)
 		if err != nil {
 			return Result{}, err
 		}
@@ -307,19 +344,152 @@ func TaskImplementationWorkflow(ctx workflow.Context, in Input) (Result, error) 
 	}, nil
 }
 
-// submitImplementation opens the merge request carrying one
+// resumeImplementation continues the implementation a refiner answer
+// unblocked. The lifecycle store is the authority: the commit must be the
+// recorded answer for the branch, and only refiner_answer_recorded may
+// start a resume. The run then implements the refined task at the answer
+// commit, commits to the existing implement/* branch, updates the same
+// merge request (marking it ready when complete or handing it to the
+// refiner again when still partial), and records the next state.
+func resumeImplementation(ctx workflow.Context, in Input) (Result, error) {
+	logger := workflow.GetLogger(ctx)
+	rb := in.Resume
+	key := lifecycle.Key{
+		Provider:        in.Provider,
+		Repository:      in.Repository,
+		ImplementBranch: rb.ImplementBranch,
+	}
+
+	var state lifecycle.State
+	if err := workflow.ExecuteActivity(ctx, lifecycle.ReadName, key).Get(ctx, &state); err != nil {
+		return Result{}, fmt.Errorf("read lifecycle state for %s: %w", key, err)
+	}
+	if state.RefinerAnswerCommit != rb.AnswerCommit {
+		reason := fmt.Sprintf("commit %s is not the recorded refiner answer for %s",
+			ShortSHA(rb.AnswerCommit), rb.ImplementBranch)
+		logger.Info("resume declined", "repository", in.Repository, "result", reason)
+		return Result{Implemented: true, Resumed: true, Status: reason}, nil
+	}
+	switch state.Status {
+	case lifecycle.StatusRefinerAnswerRecorded:
+		// The answer is pending: resume it below.
+	case lifecycle.StatusImplementationResumed:
+		reason := fmt.Sprintf("refiner answer %s is already being resumed", ShortSHA(rb.AnswerCommit))
+		logger.Info("resume declined", "repository", in.Repository, "result", reason)
+		return Result{Implemented: true, Resumed: true, Status: reason}, nil
+	default:
+		reason := fmt.Sprintf("lifecycle status %s has no pending refiner answer", state.Status)
+		logger.Info("resume declined", "repository", in.Repository, "result", reason)
+		return Result{Implemented: true, Resumed: true, Status: reason}, nil
+	}
+	logger.Info("resuming implementation after refiner answer",
+		"task", state.TaskID, "branch", state.ImplementBranch,
+		"answer_commit", ShortSHA(rb.AnswerCommit), "mr", state.MRNumber)
+
+	// A cycle that has spent its refiner hand-off rounds must not start
+	// another one. The resumed work still runs, but a still-partial
+	// outcome parks for a human instead of handing the MR back again.
+	handOffToUser := state.HandOffRound >= lifecycle.MaxHandOffRounds
+
+	var resumed lifecycle.State
+	if err := workflow.ExecuteActivity(ctx, lifecycle.RecordTransitionName, key, lifecycle.Transition{
+		To:                     lifecycle.StatusImplementationResumed,
+		RefinerAnswerCommit:    rb.AnswerCommit,
+		RefinerAnswerCommentID: state.RefinerAnswerCommentID,
+		At:                     workflow.Now(ctx),
+	}).Get(ctx, &resumed); err != nil {
+		return Result{}, fmt.Errorf("record resumed implementation for %s: %w", key, err)
+	}
+
+	impl, err := implementTask(ctx, in, implementationRun{
+		Path:   resumed.TaskPath,
+		Ref:    rb.AnswerCommit,
+		Branch: resumed.ImplementBranch,
+	})
+	if err != nil {
+		return Result{}, err
+	}
+
+	submission, err := submitImplementation(ctx, in, impl, resumed.MRNumber, resumed.BaseBranch, handOffToUser)
+	if err != nil {
+		return Result{}, err
+	}
+	impl.MergeRequest = &submission
+	if err := recordResumeOutcome(ctx, key, impl, handOffToUser); err != nil {
+		return Result{}, err
+	}
+
+	outcome := "complete"
+	if !impl.Complete {
+		outcome = "partial"
+	}
+	logger.Info("resumed implementation submitted",
+		"task", impl.TaskID, "outcome", outcome, "branch", impl.Branch,
+		"mr_number", submission.Number, "mr_url", submission.URL,
+		"draft", submission.Draft, "refiner_comment", submission.RefinerCommentID)
+
+	status := fmt.Sprintf("resumed implementation of %s: %s", impl.TaskID, outcome)
+	return Result{
+		Implemented:     true,
+		Resumed:         true,
+		Status:          status,
+		TaskPaths:       []string{impl.TaskPath},
+		Implementations: []TaskImplementation{impl},
+		MergeRequestURL: submission.URL,
+	}, nil
+}
+
+// recordResumeOutcome records what a resumed run produced: a complete
+// implementation becomes ready_for_review (the MR title already lost its
+// draft marker), a still-partial one becomes awaiting_refiner again with
+// the new hand-off, so the cycle continues on the same merge request —
+// unless the hand-off bound is spent (handOffToUser), when it parks in
+// awaiting_user for a human decision instead.
+func recordResumeOutcome(ctx workflow.Context, key lifecycle.Key, impl TaskImplementation, handOffToUser bool) error {
+	if impl.MergeRequest == nil {
+		return fmt.Errorf("record resume outcome for %s: no merge request", impl.TaskID)
+	}
+	tr := lifecycle.Transition{
+		MRNumber: impl.MergeRequest.Number,
+		MRURL:    impl.MergeRequest.URL,
+		At:       workflow.Now(ctx),
+	}
+	if impl.CommitSHA != "" {
+		tr.WorkCommits = []string{impl.CommitSHA}
+	}
+	switch {
+	case impl.Complete:
+		tr.To = lifecycle.StatusReadyForReview
+	case handOffToUser:
+		tr.To = lifecycle.StatusAwaitingUser
+	default:
+		tr.To = lifecycle.StatusAwaitingRefiner
+		tr.HandOffCommentID = impl.MergeRequest.RefinerCommentID
+	}
+	var state lifecycle.State
+	if err := workflow.ExecuteActivity(ctx, lifecycle.RecordTransitionName, key, tr).Get(ctx, &state); err != nil {
+		return fmt.Errorf("record resume outcome for %s: %w", impl.TaskID, err)
+	}
+	return nil
+}
+
+// submitImplementation opens or updates the merge request carrying one
 // implementation, based on the branch the task commit landed on, and
-// hands a partial implementation to the refiner agent.
-func submitImplementation(ctx workflow.Context, in Input, impl TaskImplementation) (MergeRequestSubmission, error) {
+// hands a partial implementation to the refiner agent. A non-zero
+// mrNumber reuses that existing merge request (a resumed implementation)
+// instead of opening a duplicate.
+func submitImplementation(ctx workflow.Context, in Input, impl TaskImplementation, mrNumber int64, base string, handOffToUser bool) (MergeRequestSubmission, error) {
 	var submitted SubmitMergeRequestResult
 	if err := workflow.ExecuteActivity(ctx, SubmitMergeRequestName, SubmitMergeRequestInput{
 		Repository:     in.Repository,
 		Implementation: impl,
-		Base:           in.Branch,
+		Base:           base,
+		MRNumber:       mrNumber,
 		CommitSHA:      in.SHA,
 		CommitMessage:  in.Message,
 		CommitAuthor:   in.Author,
 		ProviderURL:    in.ProviderURL,
+		HandOffToUser:  handOffToUser,
 	}).Get(ctx, &submitted); err != nil {
 		return MergeRequestSubmission{}, fmt.Errorf("submit merge request for %s: %w", impl.TaskID, err)
 	}
@@ -332,6 +502,20 @@ func submitImplementation(ctx workflow.Context, in Input, impl TaskImplementatio
 	}, nil
 }
 
+// implementationRun is one implementation round's target: the task to
+// implement at a ref, and — for a resumed round — the existing branch to
+// commit to instead of creating a new one.
+type implementationRun struct {
+	// Path is the task file to implement.
+	Path string
+	// Ref is the commit the task and repository context are read at.
+	Ref string
+	// Branch is an existing implement/* branch to commit to; empty for a
+	// new implementation, which creates its branch after the context
+	// loop.
+	Branch string
+}
+
 // implementTask implements one backlog task: read it, seed the
 // repository context from it, let the model request more context until it
 // proposes the changes (bounded by maxContextRounds and
@@ -340,38 +524,38 @@ func submitImplementation(ctx workflow.Context, in Input, impl TaskImplementatio
 // including a partial one, and an error only when a step failed (so
 // Temporal retries that step). The context bounds never fail the run:
 // they produce a partial outcome naming the bound.
-func implementTask(ctx workflow.Context, in Input, path string) (TaskImplementation, error) {
+func implementTask(ctx workflow.Context, in Input, run implementationRun) (TaskImplementation, error) {
 	logger := workflow.GetLogger(ctx)
 
 	var task Task
 	if err := workflow.ExecuteActivity(ctx, ReadTaskName, ReadTaskInput{
 		Repository: in.Repository,
-		Path:       path,
-		Ref:        in.SHA,
+		Path:       run.Path,
+		Ref:        run.Ref,
 	}).Get(ctx, &task); err != nil {
-		return TaskImplementation{}, fmt.Errorf("read task %s: %w", path, err)
+		return TaskImplementation{}, fmt.Errorf("read task %s: %w", run.Path, err)
 	}
 
 	var listing RepositoryListing
 	if err := workflow.ExecuteActivity(ctx, ListRepositoryName, ListRepositoryInput{
 		Repository: in.Repository,
-		Ref:        in.SHA,
+		Ref:        run.Ref,
 	}).Get(ctx, &listing); err != nil {
-		return TaskImplementation{}, fmt.Errorf("list repository for %s: %w", path, err)
+		return TaskImplementation{}, fmt.Errorf("list repository for %s: %w", run.Path, err)
 	}
 
 	// Seed the context from the task with the TASK-23 heuristic: the
 	// files the task names, then the files near the top of the listing.
 	// A task that names its files needs no request round.
-	seed := seedContext(task, listing, path)
+	seed := seedContext(task, listing, run.Path)
 	var contents []ReadFile
 	if len(seed) > 0 {
 		if err := workflow.ExecuteActivity(ctx, ReadFilesName, ReadFilesInput{
 			Repository: in.Repository,
 			Paths:      seed,
-			Ref:        in.SHA,
+			Ref:        run.Ref,
 		}).Get(ctx, &contents); err != nil {
-			return TaskImplementation{}, fmt.Errorf("read files for %s: %w", path, err)
+			return TaskImplementation{}, fmt.Errorf("read files for %s: %w", run.Path, err)
 		}
 	}
 	repoContext := Context{Files: listing.Files, Truncated: listing.Truncated, Total: listing.Total}
@@ -385,7 +569,7 @@ func implementTask(ctx workflow.Context, in Input, path string) (TaskImplementat
 	// that cannot issue requests.
 	history := []llm.Message{{Role: llm.RoleUser, Content: seedPrompt(GenerateImplementationInput{
 		Repository: in.Repository,
-		Ref:        in.SHA,
+		Ref:        run.Ref,
 		Task:       task,
 		Context:    repoContext,
 	})}}
@@ -396,7 +580,7 @@ func implementTask(ctx workflow.Context, in Input, path string) (TaskImplementat
 		var round ContextRound
 		if err := workflow.ExecuteActivity(ctx, RequestContextName, RequestContextInput{
 			Repository:  in.Repository,
-			Ref:         in.SHA,
+			Ref:         run.Ref,
 			Task:        task,
 			Context:     repoContext,
 			History:     history,
@@ -404,15 +588,15 @@ func implementTask(ctx workflow.Context, in Input, path string) (TaskImplementat
 			MaxRounds:   maxContextRounds,
 			BudgetBytes: maxContextBudgetBytes,
 		}).Get(ctx, &round); err != nil {
-			return TaskImplementation{}, fmt.Errorf("request context for %s: %w", path, err)
+			return TaskImplementation{}, fmt.Errorf("request context for %s: %w", run.Path, err)
 		}
 		if round.Implementation != nil {
-			return finishImplementation(ctx, in, task, path, *round.Implementation, rounds, refusals, false)
+			return finishImplementation(ctx, in, task, run, *round.Implementation, rounds, refusals, false)
 		}
 		rounds++
 		refused, err := executeContextRequests(ctx, in, task, &repoContext, round.Requests)
 		if err != nil {
-			return TaskImplementation{}, fmt.Errorf("execute context requests for %s: %w", path, err)
+			return TaskImplementation{}, fmt.Errorf("execute context requests for %s: %w", run.Path, err)
 		}
 		refusals = append(refusals, refused...)
 		for _, r := range refused {
@@ -439,25 +623,26 @@ func implementTask(ctx workflow.Context, in Input, path string) (TaskImplementat
 	var impl Implementation
 	if err := workflow.ExecuteActivity(ctx, GenerateImplementationName, GenerateImplementationInput{
 		Repository:        in.Repository,
-		Ref:               in.SHA,
+		Ref:               run.Ref,
 		Task:              task,
 		Context:           repoContext,
 		History:           history,
 		Refusals:          refusals,
 		RoundBoundReached: roundBoundReached,
 	}).Get(ctx, &impl); err != nil {
-		return TaskImplementation{}, fmt.Errorf("generate implementation for %s: %w", path, err)
+		return TaskImplementation{}, fmt.Errorf("generate implementation for %s: %w", run.Path, err)
 	}
-	return finishImplementation(ctx, in, task, path, impl, rounds, refusals, roundBoundReached)
+	return finishImplementation(ctx, in, task, run, impl, rounds, refusals, roundBoundReached)
 }
 
 // finishImplementation turns the model's implementation into the task's
 // outcome: it applies the context bounds to a partial outcome, creates
-// the implementation branch from the task commit, and commits the
-// proposed changes to it — each its own activity, so a retry re-runs only
-// the step that failed. The branch is created only after the context loop
-// and the generation, so a context storm cannot leave orphan branches.
-func finishImplementation(ctx workflow.Context, in Input, task Task, path string, impl Implementation, rounds int, refusals []ContextRefusal, roundBoundReached bool) (TaskImplementation, error) {
+// the implementation branch from the task commit (or reuses the branch a
+// resumed run already has), and commits the proposed changes to it — each
+// its own activity, so a retry re-runs only the step that failed. The
+// branch is created only after the context loop and the generation, so a
+// context storm cannot leave orphan branches.
+func finishImplementation(ctx workflow.Context, in Input, task Task, run implementationRun, impl Implementation, rounds int, refusals []ContextRefusal, roundBoundReached bool) (TaskImplementation, error) {
 	logger := workflow.GetLogger(ctx)
 
 	impl.ContextRounds = rounds
@@ -473,7 +658,7 @@ func finishImplementation(ctx workflow.Context, in Input, task Task, path string
 	}
 
 	result := TaskImplementation{
-		TaskPath:        path,
+		TaskPath:        run.Path,
 		TaskID:          task.ID,
 		TaskTitle:       task.Title,
 		Complete:        impl.Complete,
@@ -484,21 +669,26 @@ func finishImplementation(ctx workflow.Context, in Input, task Task, path string
 		ContextRefusals: impl.ContextRefusals,
 	}
 
-	// Create the implementation branch from the task commit, then commit
-	// the proposed changes to it — each its own activity, so a retry
-	// re-runs only the step that failed.
-	var branch ImplementationBranch
-	if err := workflow.ExecuteActivity(ctx, CreateImplementationBranchName, CreateImplementationBranchInput{
-		Repository: in.Repository,
-		TaskID:     task.ID,
-		TaskTitle:  task.Title,
-		FromRef:    in.SHA,
-	}).Get(ctx, &branch); err != nil {
-		return TaskImplementation{}, fmt.Errorf("create implementation branch for %s: %w", path, err)
-	}
-	result.Branch = branch.Name
-	if err := recordImplementationStarted(ctx, in, task, path, branch.Name); err != nil {
-		return TaskImplementation{}, err
+	// A new implementation creates its branch from the task commit; a
+	// resumed one continues on the branch the draft MR already proposes.
+	// Each step is its own activity, so a retry re-runs only the step
+	// that failed.
+	if run.Branch != "" {
+		result.Branch = run.Branch
+	} else {
+		var branch ImplementationBranch
+		if err := workflow.ExecuteActivity(ctx, CreateImplementationBranchName, CreateImplementationBranchInput{
+			Repository: in.Repository,
+			TaskID:     task.ID,
+			TaskTitle:  task.Title,
+			FromRef:    run.Ref,
+		}).Get(ctx, &branch); err != nil {
+			return TaskImplementation{}, fmt.Errorf("create implementation branch for %s: %w", run.Path, err)
+		}
+		result.Branch = branch.Name
+		if err := recordImplementationStarted(ctx, in, task, run.Path, branch.Name); err != nil {
+			return TaskImplementation{}, err
+		}
 	}
 
 	if len(impl.Changes) == 0 {
@@ -506,7 +696,7 @@ func finishImplementation(ctx workflow.Context, in Input, task Task, path string
 		// outcome). The branch still carries the task, so the draft MR
 		// can be opened against it and the refiner has somewhere to
 		// hand the work back to.
-		logger.Info("implementation proposes no changes", "task", task.ID, "branch", branch.Name)
+		logger.Info("implementation proposes no changes", "task", task.ID, "branch", result.Branch)
 		return result, nil
 	}
 
@@ -517,18 +707,18 @@ func finishImplementation(ctx workflow.Context, in Input, task Task, path string
 	var commit CommitImplementationResult
 	if err := workflow.ExecuteActivity(ctx, CommitImplementationName, CommitImplementationInput{
 		Repository: in.Repository,
-		Branch:     branch.Name,
+		Branch:     result.Branch,
 		Message:    commitMessage(task, impl),
 		Files:      changes,
 	}).Get(ctx, &commit); err != nil {
-		return TaskImplementation{}, fmt.Errorf("commit implementation for %s: %w", path, err)
+		return TaskImplementation{}, fmt.Errorf("commit implementation for %s: %w", run.Path, err)
 	}
 	result.ChangedFiles = commit.Files
 	result.CommitSHA = commit.SHA
 
 	logger.Info("task implemented",
 		"task", task.ID, "complete", impl.Complete,
-		"branch", branch.Name, "commit", ShortSHA(commit.SHA),
+		"branch", result.Branch, "commit", ShortSHA(commit.SHA),
 		"files", len(commit.Files), "context_rounds", rounds)
 	return result, nil
 }

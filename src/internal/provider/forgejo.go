@@ -178,6 +178,27 @@ func (c *ForgejoClient) CreateMergeRequest(ctx context.Context, repo, title, des
 	return mergeRequestFrom(resp), nil
 }
 
+// UpdateMergeRequest implements Client. Forgejo's pull request edit
+// payload has no draft field: a draft is expressed by the title ("WIP:"
+// or "Draft:"), so the caller makes a draft ready for review by replacing
+// the title. The description is updated in the same call, so a resumed
+// implementation never opens a second merge request. The draft argument
+// is part of the provider-neutral capability and is not sent to Forgejo.
+func (c *ForgejoClient) UpdateMergeRequest(ctx context.Context, repo string, number int64, title, description string, draft bool) (MergeRequest, error) {
+	path, err := repoPath(repo, "pulls/"+strconv.FormatInt(number, 10))
+	if err != nil {
+		return MergeRequest{}, err
+	}
+	body := editPullRequestRequest{Title: title, Body: description}
+	var resp pullRequestResponse
+	if err := c.do(ctx, http.MethodPatch, path, nil, body, &resp); err != nil {
+		return MergeRequest{}, err
+	}
+	mr := mergeRequestFrom(resp)
+	mr.Draft = draft
+	return mr, nil
+}
+
 // GetMergeRequest implements Client.
 func (c *ForgejoClient) GetMergeRequest(ctx context.Context, repo string, number int64) (MergeRequest, error) {
 	path, err := repoPath(repo, "pulls/"+strconv.FormatInt(number, 10))
@@ -439,6 +460,11 @@ type createPullRequestRequest struct {
 	Head  string `json:"head"`
 	Base  string `json:"base"`
 	Draft bool   `json:"draft"`
+}
+
+type editPullRequestRequest struct {
+	Title string `json:"title"`
+	Body  string `json:"body"`
 }
 
 type pullRequestResponse struct {

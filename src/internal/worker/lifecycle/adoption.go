@@ -93,6 +93,14 @@ func (f AdoptionFacts) State() (State, error) {
 				ErrInvalidState, f.Key.ImplementBranch)
 		}
 	}
+	// A branch always carries the task commit it was created from. When a
+	// writer cannot read a separate work commit (a refiner parking an
+	// existing draft without producing one), that commit is the work the
+	// branch proves.
+	workCommits := f.WorkCommits
+	if len(workCommits) == 0 && f.Status() != StatusImplementationStarted {
+		workCommits = []string{taskCommit}
+	}
 	s := State{
 		Version:                StateVersion,
 		Provider:               f.Key.Provider,
@@ -104,7 +112,7 @@ func (f AdoptionFacts) State() (State, error) {
 		TaskCommit:             taskCommit,
 		MRNumber:               f.MRNumber,
 		MRURL:                  f.MRURL,
-		WorkCommits:            f.WorkCommits,
+		WorkCommits:            workCommits,
 		HandOffCommentID:       f.HandOffCommentID,
 		HandOffRound:           f.HandOffRound,
 		RefinerAnswerCommit:    f.RefinerAnswerCommit,

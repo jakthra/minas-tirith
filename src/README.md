@@ -431,8 +431,14 @@ workflows; the worker executes them.
   - **Trigger**: a push that adds or modifies a backlog task (`type:
     task`) under `backlog/tasks/`. The shared backlog classification
     decides this before the workflow starts; story-only commits start
-    the review agent instead, and commits on any agent branch
-    (`refine/*`, `implement/*`) start neither.
+    the review agent instead. Ordinary commits on any agent branch
+    (`refine/*`, `implement/*`) start neither agent, so the agents never
+    re-trigger on their own output. The one exception is the refiner's
+    answer commit on an `implement/*` draft MR: its message carries the
+    shared `Answer refiner hand-off on implementation MR` marker, so it
+    routes to the resume run below instead of being discarded. The
+    workflow still verifies the commit against the lifecycle state before
+    acting.
   - **Context protocol** (TASK-26): the model selects its own
     repository context instead of receiving a fixed slice. Each reply is
     one JSON object parsed by `ChatJSON` (the LLM client is single-shot;
@@ -484,11 +490,27 @@ workflows; the worker executes them.
     identifies the task the MR implements from the title, reads the
     hand-off and that task file, answers the open questions in the task,
     commits the updated task to the MR's `implement/*` branch, and posts
-    a response that states what it refined and why. The answer therefore
-    lives where the implementation continues, instead of leaving the
-    task as a dead end. Complete implementation MRs (`Implement ...`,
-    non-draft) never involve the refiner, and user-created MRs stay
-    outside the loop.
+    a response that states what it refined and why. That answer commit
+    is the deliberate hand-off back: the resume run (TASK-31) reads the
+    lifecycle state, verifies this commit is the recorded refiner answer,
+    records `implementation_resumed`, implements the refined task against
+    the existing branch, and updates the **same** merge request rather
+    than opening a duplicate. A complete outcome replaces the draft title
+    with `Implement <TASK-ID>: <title>` through the provider's merge
+    request update (the Forgejo draft marker lives in the title, so this
+    is what makes it ready for review); a still-partial outcome updates
+    the description, posts a fresh `@refiner` hand-off, and returns the
+    state to `awaiting_refiner`, so the cycle can continue on that MR.
+    When the refiner cannot answer a hand-off (it says a human decision
+    is needed, or produces no task change), the MR is parked in
+    `awaiting_user`: the refiner posts a response asking the user for the
+    decision, and a user answer on that same MR re-enters the refiner
+    flow. A still-partial resume is also limited to
+    `lifecycle.MaxHandOffRounds` refiner rounds; past that bound the
+    implementation agent updates the MR with a user-input request and
+    parks it for a human instead of tagging the refiner again. Complete
+    implementation MRs (`Implement ...`, non-draft) never involve the
+    refiner, and user-created MRs stay outside the loop.
   - **Result**: `Result.MergeRequestURL` carries the first opened MR,
     and every `TaskImplementation.MergeRequest` reports its own MR
     (number, title, URL, draft state, refiner comment); the workflow
@@ -535,6 +557,7 @@ Statuses (`lifecycle.Status`), in life-cycle order:
 | --- | --- |
 | `implementation_started` | Branch exists; no merge request yet |
 | `awaiting_refiner` | Partial implementation; draft MR carries an open refiner hand-off |
+| `awaiting_user` | Partial implementation parked for a human decision: the refiner could not answer, or the hand-off bound is spent |
 | `refiner_answer_recorded` | Refiner answered the hand-off; answer commit is on the branch, no resume run yet |
 | `implementation_resumed` | A resume run is acting on a recorded refiner answer |
 | `ready_for_review` | Complete implementation; terminal for the cycle |
@@ -563,14 +586,17 @@ implementation_started
         +--> ready_for_review      complete
         +--> awaiting_refiner      partial (draft MR)
                   |  (refiner agent answers)
-                  v
-        refiner_answer_recorded
-                  |  (TASK-31 resume run starts)
-                  v
-        implementation_resumed
-                  +--> ready_for_review   resumed implementation completes
-                  +--> awaiting_refiner   still partial; next round
-                  +--> terminal_failure   non-retryable failure
+                  +-----------------------------+
+                  |                             |
+                  |  (refiner cannot answer)    v
+                  +--> awaiting_user      refiner_answer_recorded
+                              |                   |  (TASK-31 resume run starts)
+                              |  (user answers)   v
+                              +--------> implementation_resumed
+                                                  +--> ready_for_review   resumed implementation completes
+                                                  +--> awaiting_refiner   still partial; next round
+                                                  +--> awaiting_user      hand-off bound spent
+                                                  +--> terminal_failure   non-retryable failure
 ```
 
 | # | From | To | Writer | When |
@@ -578,15 +604,23 @@ implementation_started
 | 1 | `implementation_started` | `ready_for_review` | implementation agent | outcome record after MR submission, complete |
 | 2 | `implementation_started` | `awaiting_refiner` | implementation agent | outcome record after MR submission, partial (draft) |
 | 3 | `awaiting_refiner` | `refiner_answer_recorded` | refiner agent | implementation-draft hand-off answered |
+| 3a | `awaiting_refiner` | `awaiting_user` | refiner agent | hand-off cannot be answered (needs user input or no task change) |
+| 3b | `awaiting_user` | `refiner_answer_recorded` | refiner agent | user answer on the parked MR refined into the task |
 | 4 | `refiner_answer_recorded` | `implementation_resumed` | TASK-31 | resume run starts for the answered hand-off |
 | 5 | `implementation_resumed` | `ready_for_review` | TASK-31 | resumed implementation completes |
 | 6 | `implementation_resumed` | `awaiting_refiner` | TASK-31 | resumed implementation still partial; next round |
+| 6a | `implementation_resumed` | `awaiting_user` | TASK-31 | hand-off bound spent; parks for a human |
 | 7 | `implementation_resumed` | `terminal_failure` | TASK-31 | terminal, non-retryable failure |
 
-Transitions 1–3 are written by the agents shipped in this repository
-(TASK-32.5, TASK-32.6). Transitions 4–7 are defined in the matrix now and
-are written when TASK-31 lands the resume route. Every `awaiting_refiner`
-write starts a hand-off round and increments `HandOffRound`.
+Transitions 1–3 and 3a–3b are written by the agents shipped in this
+repository. Transitions 4–6a are written by the implementation agent's
+resume route (TASK-31): the refiner answer commit routes to a resume run,
+which records `implementation_resumed`, reruns the implementation on the
+existing branch and MR, then records `ready_for_review`, `awaiting_refiner`,
+or — when `MaxHandOffRounds` is spent — `awaiting_user`. Transition 7 is
+reserved for a non-retryable resume failure. Every `awaiting_refiner` write
+starts a hand-off round and increments `HandOffRound`; the `awaiting_user`
+writes do not.
 
 ### Source of truth and alternatives
 
@@ -626,7 +660,9 @@ by Go DDL. Files live at
 `implementations` (one row per key, status and version checks, the
 `(repository, status)` index `List` uses) and `lifecycle_transitions`
 (append-only audit: one row per applied transition, `from_status = ''` for a
-creation, foreign key to the implementation).
+creation, foreign key to the implementation). `00002_awaiting_user_status.sql`
+widens the status check with `awaiting_user`; its down migration folds parked
+rows back into `awaiting_refiner` so the older constraint still applies.
 
 The files are embedded with `//go:embed migrations/*.sql` and applied at
 worker startup by `lifecycle.Migrate` (`goose.Up`) through the same `pgxpool`
@@ -707,11 +743,22 @@ migrates it, and injects one store into both templates.
   implementation-draft hand-off path and before the response comment, it
   records `refiner_answer_recorded` with the answer commit and the answered
   comment id. It uses `AdoptAndRecord`, adopting the `awaiting_refiner` row a
-  pre-store draft MR proves.
-- **TASK-31** (not yet shipped): reads the row to decide a resume (task
-  commit, current work commit, pending answer) and writes
-  `implementation_resumed`, then `ready_for_review`, `awaiting_refiner`, or
-  `terminal_failure` with a reason.
+  pre-store draft MR proves. When it cannot answer the hand-off (the
+  interpretation says `needs_user_input`, or produced no task update), it
+  records `awaiting_user` and posts a response asking the user for the
+  decision on the same MR; a later user answer there moves the row back to
+  `refiner_answer_recorded`.
+- **Implementation resume route** (TASK-31): a refiner answer commit on
+  an `implement/*` branch reads the row and verifies the commit is
+  `RefinerAnswerCommit` in `refiner_answer_recorded` before doing work. It
+  writes `implementation_resumed`, then `ready_for_review` (complete,
+  same MR made ready), `awaiting_refiner` (still partial, new hand-off
+  on the same MR), or `awaiting_user` (still partial and
+  `HandOffRound >= MaxHandOffRounds`; the MR is updated with a
+  user-input request instead of another `@refiner` hand-off). Only
+  `refiner_answer_recorded` starts a resume; a replayed or ordinary
+  implementation commit does not, so the agent cannot restart itself in a
+  loop.
 - **A parent orchestrator** (TASK-33 and beyond): calls `Read` and `List` to
   see one implementation or a whole board.
 
@@ -765,11 +812,15 @@ the autonomous agents need:
   each file as needed (`Commit`).
 - **Merge requests**: open (`CreateMergeRequest`, as a draft or a regular
   MR — the caller states which), fetch details
-  (`GetMergeRequest`, including the draft state), list and add conversation comments
-  (`ListMergeRequestComments`, `AddMergeRequestComment`), and list the
-  inline review comments with their file/line positions
-  (`ListMergeRequestReviewComments` — Forgejo webhooks do not carry
-  inline positions, so the comment loop resolves them through this).
+  (`GetMergeRequest`, including the draft state), update an existing MR's
+  title, description, and draft state (`UpdateMergeRequest` — the resume
+  route uses it to make a draft ready, because Forgejo 16 expresses draft
+  state in the title rather than in the create/edit payload), list and add
+  conversation comments (`ListMergeRequestComments`,
+  `AddMergeRequestComment`), and list the inline review comments with
+  their file/line positions (`ListMergeRequestReviewComments` — Forgejo
+  webhooks do not carry inline positions, so the comment loop resolves
+  them through this).
 - **Webhooks**: register a repository webhook delivering the chosen
   events, as JSON signed with a secret, to a target URL
   (`CreateWebhook` — the seam the interactive installer uses).
