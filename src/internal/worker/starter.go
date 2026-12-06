@@ -25,12 +25,13 @@ type Starter struct {
 	templates []Template
 	// queues maps workflow type name → task queue, filled by Register.
 	queues map[string]string
-	// activityQueues maps activity type name → task queue, filled by
-	// Register: an activity runs on the queue of the template that
-	// registered it, so ExecuteActivity can reach it. The runner's
-	// workers poll only those queues — no worker polls the base queue —
-	// so an activity sent anywhere else never executes.
-	activityQueues map[string]string
+	// activityQueues maps activity type name → the task queues that
+	// registered it, filled by Register. A shared activity set (the same
+	// activity name registered by several templates) runs on each of
+	// those queues, so a workflow on any of them can execute it. The
+	// runner's workers poll only these queues — no worker polls the base
+	// queue — so an activity sent anywhere else never executes.
+	activityQueues map[string][]string
 }
 
 // NewStarter returns a starter that starts workflows on task queues
@@ -41,7 +42,7 @@ func NewStarter(c client.Client, baseQueue string) *Starter {
 		client:         c,
 		baseQueue:      baseQueue,
 		queues:         make(map[string]string),
-		activityQueues: make(map[string]string),
+		activityQueues: make(map[string][]string),
 	}
 }
 
@@ -69,9 +70,6 @@ func (s *Starter) Register(t Template) error {
 		if a.Name == "" || a.Fn == nil {
 			return fmt.Errorf("worker: template %q has an activity without name or function", t.Name())
 		}
-		if _, taken := s.activityQueues[a.Name]; taken {
-			return fmt.Errorf("worker: activity %q of template %q is already registered", a.Name, t.Name())
-		}
 	}
 	for _, tr := range t.Triggers() {
 		if tr.Kind == "" {
@@ -97,7 +95,7 @@ func (s *Starter) Register(t Template) error {
 		s.queues[wf.Name] = s.TaskQueue(t.Name())
 	}
 	for _, a := range t.Activities() {
-		s.activityQueues[a.Name] = s.TaskQueue(t.Name())
+		s.activityQueues[a.Name] = append(s.activityQueues[a.Name], s.TaskQueue(t.Name()))
 	}
 	return nil
 }
@@ -105,6 +103,15 @@ func (s *Starter) Register(t Template) error {
 // TaskQueue returns the task queue the given template's workflows run on.
 func (s *Starter) TaskQueue(template string) string {
 	return s.baseQueue + "-" + template
+}
+
+// ActivityQueues returns the task queues an activity type is registered
+// on, in registration order. A shared activity set registers the same
+// name on several queues, one per template; a name no template provides
+// returns nil. The returned slice is a copy.
+func (s *Starter) ActivityQueues(activity string) []string {
+	queues := s.activityQueues[activity]
+	return append([]string(nil), queues...)
 }
 
 // Triggers returns the event triggers of all registered templates, in

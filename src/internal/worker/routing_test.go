@@ -95,8 +95,8 @@ func newBridge(t *testing.T, p provider.Client) *recordingStarter {
 	starter := &recordingStarter{provider: p}
 	validate := worker.NewStarter(nil, "minas-tirith")
 	for _, tmpl := range []worker.Template{
-		userstoryreview.Template(p, llm.NewFake()),
-		taskimplementation.Template(p, llm.NewFake()),
+		userstoryreview.Template(p, llm.NewFake(), nil),
+		taskimplementation.Template(p, llm.NewFake(), nil),
 	} {
 		if err := validate.Register(tmpl); err != nil {
 			t.Fatalf("Register(%s): %v", tmpl.Name(), err)

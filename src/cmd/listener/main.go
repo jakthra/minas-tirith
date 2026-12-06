@@ -60,14 +60,15 @@ func main() {
 	// management stay untouched.
 	//
 	// The listener never executes activities (the worker binary does), so
-	// it registers the template with nil clients: the activity functions
-	// are validated for registration but never called here.
+	// it registers the template with nil clients and no lifecycle store:
+	// the activity functions are validated for registration but never
+	// called here.
 	starter := worker.NewStarter(tc, cfg.Temporal.TaskQueue)
-	if err := starter.Register(userstoryreview.Template(nil, nil)); err != nil {
+	if err := starter.Register(userstoryreview.Template(nil, nil, nil)); err != nil {
 		slog.Error("failed to register agent template", "error", err)
 		os.Exit(1)
 	}
-	if err := starter.Register(taskimplementation.Template(nil, nil)); err != nil {
+	if err := starter.Register(taskimplementation.Template(nil, nil, nil)); err != nil {
 		slog.Error("failed to register agent template", "error", err)
 		os.Exit(1)
 	}

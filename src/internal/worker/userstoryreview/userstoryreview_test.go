@@ -15,6 +15,7 @@ import (
 	"minas-tirith/internal/provider"
 	"minas-tirith/internal/worker"
 	"minas-tirith/internal/worker/backlog"
+	"minas-tirith/internal/worker/lifecycle"
 )
 
 // newTestEnv registers the template's workflow and activities with a test
@@ -35,7 +36,7 @@ func newTestEnvWithClients(t *testing.T, p provider.Client, l llm.Client) *tests
 	t.Helper()
 	suite := testsuite.WorkflowTestSuite{}
 	env := suite.NewTestWorkflowEnvironment()
-	tmpl := Template(p, l)
+	tmpl := Template(p, l, nil)
 	for _, wf := range tmpl.Workflows() {
 		env.RegisterWorkflowWithOptions(wf.Fn, workflow.RegisterOptions{Name: wf.Name})
 	}
@@ -1279,7 +1280,7 @@ func TestBuildMRDescription(t *testing.T) {
 // --- Template wiring ---
 
 func TestTemplate(t *testing.T) {
-	tmpl := Template(provider.NewFake(), llm.NewFake())
+	tmpl := Template(provider.NewFake(), llm.NewFake(), nil)
 	if tmpl.Name() == "" {
 		t.Error("template name is empty")
 	}
@@ -1302,8 +1303,8 @@ func TestTemplate(t *testing.T) {
 		}
 	}
 	activities := tmpl.Activities()
-	if len(activities) != 13 {
-		t.Fatalf("activities = %d, want 13 (the shared backlog classification, the routing check, then analyzeCommit, fetchStory, generateTickets, createRefinementBranch, commitTickets, openMergeRequest, findRefinement, collectTickets, interpretComment, applyTicketUpdates, postResponseComment)", len(activities))
+	if len(activities) != 16 {
+		t.Fatalf("activities = %d, want 16 (the shared backlog classification, the routing check, then analyzeCommit, fetchStory, generateTickets, createRefinementBranch, commitTickets, openMergeRequest, findRefinement, collectTickets, interpretComment, applyTicketUpdates, postResponseComment, and the three shared lifecycle activities)", len(activities))
 	}
 	wantNames := []string{
 		backlog.ClassifyCommitActivity,
@@ -1319,6 +1320,9 @@ func TestTemplate(t *testing.T) {
 		InterpretCommentName,
 		ApplyTicketUpdatesName,
 		PostResponseCommentName,
+		lifecycle.StartName,
+		lifecycle.RecordTransitionName,
+		lifecycle.ReadName,
 	}
 	for i, want := range wantNames {
 		if activities[i].Name != want {
@@ -1354,7 +1358,7 @@ func TestTemplate(t *testing.T) {
 // the decoded value the trigger's ClassifyResult factory created.
 func route(t *testing.T, ev event.Event, c any) (Input, bool) {
 	t.Helper()
-	tr := Template(nil, nil).Triggers()[0]
+	tr := Template(nil, nil, nil).Triggers()[0]
 	got, ok := tr.Route(ev, c)
 	if !ok {
 		return Input{}, false
@@ -1469,7 +1473,7 @@ func TestRouteFromClassification(t *testing.T) {
 }
 
 // The template must satisfy worker.Template so the runner can register it.
-var _ worker.Template = Template(nil, nil)
+var _ worker.Template = Template(nil, nil, nil)
 
 // --- Activity environment tests ---
 

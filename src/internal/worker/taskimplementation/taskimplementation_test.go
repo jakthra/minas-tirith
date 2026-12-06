@@ -14,6 +14,7 @@ import (
 	"minas-tirith/internal/provider"
 	"minas-tirith/internal/worker"
 	"minas-tirith/internal/worker/backlog"
+	"minas-tirith/internal/worker/lifecycle"
 )
 
 const (
@@ -33,7 +34,7 @@ func newTestEnv(t *testing.T) *testsuite.TestWorkflowEnvironment {
 	t.Helper()
 	suite := testsuite.WorkflowTestSuite{}
 	env := suite.NewTestWorkflowEnvironment()
-	tmpl := Template(nil, nil)
+	tmpl := Template(nil, nil, nil)
 	for _, wf := range tmpl.Workflows() {
 		env.RegisterWorkflowWithOptions(wf.Fn, workflow.RegisterOptions{Name: wf.Name})
 	}
@@ -50,7 +51,7 @@ func newIntegrationEnv(t *testing.T, p provider.Client, l llm.Client) *testsuite
 	t.Helper()
 	suite := testsuite.WorkflowTestSuite{}
 	env := suite.NewTestWorkflowEnvironment()
-	tmpl := Template(p, l)
+	tmpl := Template(p, l, nil)
 	for _, wf := range tmpl.Workflows() {
 		env.RegisterWorkflowWithOptions(wf.Fn, workflow.RegisterOptions{Name: wf.Name})
 	}
@@ -84,7 +85,7 @@ func commitEvent(added, modified []string) event.Event {
 func route(t *testing.T, ev event.Event, c any) (Input, bool) {
 	t.Helper()
 	var tr worker.Trigger
-	for _, candidate := range Template(nil, nil).Triggers() {
+	for _, candidate := range Template(nil, nil, nil).Triggers() {
 		if candidate.Kind == event.KindCommit {
 			tr = candidate
 		}
@@ -229,14 +230,14 @@ func TestRouteFromClassification(t *testing.T) {
 func TestRouteDeclinesMismatchedClassification(t *testing.T) {
 	// A classification that is not the shared one yields no input.
 	ev := commitEvent([]string{taskPath}, nil)
-	tr := Template(nil, nil).Triggers()[0]
+	tr := Template(nil, nil, nil).Triggers()[0]
 	if _, ok := tr.Route(ev, "not a classification"); ok {
 		t.Error("route accepted a foreign classification")
 	}
 }
 
 func TestTemplateRegistration(t *testing.T) {
-	tmpl := Template(nil, nil)
+	tmpl := Template(nil, nil, nil)
 	if tmpl.Name() != "taskimplementation" {
 		t.Errorf("Name() = %q", tmpl.Name())
 	}
@@ -252,9 +253,12 @@ func TestTemplateRegistration(t *testing.T) {
 		CreateImplementationBranchName,
 		CommitImplementationName,
 		SubmitMergeRequestName,
+		lifecycle.StartName,
+		lifecycle.RecordTransitionName,
+		lifecycle.ReadName,
 	}
 	if len(acts) != len(wantNames) {
-		t.Fatalf("activities = %d, want %d (the routing check, the repository tooling, and the LLM steps)", len(acts), len(wantNames))
+		t.Fatalf("activities = %d, want %d (the routing check, the repository tooling, the LLM steps, and the shared lifecycle set)", len(acts), len(wantNames))
 	}
 	for i, want := range wantNames {
 		if acts[i].Name != want || acts[i].Fn == nil {

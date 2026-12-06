@@ -49,12 +49,9 @@ func TestStarterRegisterResolvesTaskQueues(t *testing.T) {
 	// of the template that registered it, so ExecuteActivity can reach
 	// the worker that polls for it. No worker polls the base queue.
 	for name, want := range map[string]string{"agentA.noop": "base-agentA", "agentB.noop": "base-agentB"} {
-		queue, ok := s.activityQueues[name]
-		if !ok {
-			t.Fatalf("activity %q did not resolve to a task queue", name)
-		}
-		if queue != want {
-			t.Errorf("activity %q resolved to %q, want %q", name, queue, want)
+		queues := s.activityQueues[name]
+		if len(queues) != 1 || queues[0] != want {
+			t.Errorf("activity %q resolves to %v, want [%s]", name, queues, want)
 		}
 	}
 }
@@ -140,15 +137,41 @@ func TestStarterRegisterRejectsDuplicateTemplateAndWorkflow(t *testing.T) {
 	if err := s.Register(validTemplate("agentB", "workflowA")); err == nil {
 		t.Error("duplicate workflow name was accepted")
 	}
-	// A duplicate activity name is ambiguous — which queue would run it?
-	// — and is rejected the same way.
-	dupe := fakeTemplate{
-		name:       "agentB",
-		workflows:  []Workflow{{Name: "workflowB", Fn: noopWorkflow}},
-		activities: []Activity{{Name: "agentA.noop", Fn: noopActivity}},
+}
+
+func TestStarterSharedActivityRunsOnEveryQueue(t *testing.T) {
+	// A shared activity set is registered by several templates, each on
+	// its own queue. That is not a collision: a workflow executes the
+	// activity on its own queue. A standalone ExecuteActivity by name has
+	// no workflow to pick the queue from, so it must refuse the ambiguity
+	// instead of choosing one queue silently.
+	s := NewStarter(nil, "base")
+	for _, tmpl := range []fakeTemplate{
+		{
+			name:       "agentA",
+			workflows:  []Workflow{{Name: "workflowA", Fn: noopWorkflow}},
+			activities: []Activity{{Name: "shared.activity", Fn: noopActivity}},
+		},
+		{
+			name:       "agentB",
+			workflows:  []Workflow{{Name: "workflowB", Fn: noopWorkflow}},
+			activities: []Activity{{Name: "shared.activity", Fn: noopActivity}},
+		},
+	} {
+		if err := s.Register(tmpl); err != nil {
+			t.Fatalf("register %q with a shared activity: %v", tmpl.name, err)
+		}
 	}
-	if err := s.Register(dupe); err == nil {
-		t.Error("duplicate activity name was accepted")
+	got := s.ActivityQueues("shared.activity")
+	want := []string{"base-agentA", "base-agentB"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("shared activity queues = %v, want %v", got, want)
+	}
+	if _, err := s.activityOptions("shared.activity"); err == nil {
+		t.Error("ambiguous activity was accepted for a standalone execution")
+	}
+	if got := s.ActivityQueues("unknown.activity"); got != nil {
+		t.Errorf("unknown activity queues = %v, want nil", got)
 	}
 }
 

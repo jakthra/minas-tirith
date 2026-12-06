@@ -215,16 +215,22 @@ func (s *Starter) ExecuteActivity(ctx context.Context, activity string, arg any,
 
 // activityOptions builds the start options for one activity: its ID, the
 // schedule-to-close budget, and the task queue of the template that
-// registered the activity. It reports an error for an activity no
-// registered template provides.
+// registered the activity. A shared activity name registered on several
+// queues is ambiguous for a standalone execution and is refused rather
+// than sent to an arbitrary queue; a name no registered template
+// provides is refused too.
 func (s *Starter) activityOptions(activity string) (client.StartActivityOptions, error) {
-	queue, ok := s.activityQueues[activity]
-	if !ok {
+	queues := s.activityQueues[activity]
+	switch len(queues) {
+	case 0:
 		return client.StartActivityOptions{}, fmt.Errorf("worker: activity: unregistered activity %q", activity)
+	case 1:
+	default:
+		return client.StartActivityOptions{}, fmt.Errorf("worker: activity: ambiguous activity %q registered on queues %v", activity, queues)
 	}
 	return client.StartActivityOptions{
 		ID:                     fmt.Sprintf("classify-%d", time.Now().UnixNano()),
-		TaskQueue:              queue,
+		TaskQueue:              queues[0],
 		ScheduleToCloseTimeout: classifyTimeout,
 	}, nil
 }

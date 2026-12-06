@@ -8,13 +8,17 @@ import (
 	"minas-tirith/internal/provider"
 	"minas-tirith/internal/worker"
 	"minas-tirith/internal/worker/backlog"
+	"minas-tirith/internal/worker/lifecycle"
 )
 
 // template implements worker.Template for the task implementation agent.
 // It holds the routing check activity; the shared backlog classification
-// is registered by the user story review template.
+// is registered by the user story review template. It also registers the
+// shared lifecycle activity set so its workflow reaches the state store on
+// this template's own task queue.
 type template struct {
 	activities *Activities
+	lifecycle  *lifecycle.Activities
 }
 
 // Name identifies the template; its task queue is the configured base
@@ -32,7 +36,8 @@ func (template) Workflows() []worker.Workflow {
 // check that declines commits the agent must not act on, the repository
 // tooling the implementation workflow reads the task, inspects the
 // repository, and commits its changes through, the LLM steps that run the
-// context conversation and implement the task.
+// context conversation and implement the task, and the shared lifecycle
+// state activities.
 func (t template) Activities() []worker.Activity {
 	return []worker.Activity{
 		{Name: CheckCommitName, Fn: t.activities.CheckCommit},
@@ -45,6 +50,9 @@ func (t template) Activities() []worker.Activity {
 		{Name: CreateImplementationBranchName, Fn: t.activities.CreateImplementationBranch},
 		{Name: CommitImplementationName, Fn: t.activities.CommitImplementation},
 		{Name: SubmitMergeRequestName, Fn: t.activities.SubmitMergeRequest},
+		{Name: lifecycle.StartName, Fn: t.lifecycle.Start},
+		{Name: lifecycle.RecordTransitionName, Fn: t.lifecycle.RecordTransition},
+		{Name: lifecycle.ReadName, Fn: t.lifecycle.Read},
 	}
 }
 
@@ -68,10 +76,11 @@ func (t template) Triggers() []worker.Trigger {
 }
 
 // Template returns the task implementation agent's worker template, wired
-// to the given provider and LLM clients. The activities use them for
-// repository access and for implementing the task.
-func Template(p provider.Client, l llm.Client) worker.Template {
-	return template{activities: NewActivities(p, l)}
+// to the given provider and LLM clients and the worker's lifecycle store.
+// The activities use the clients for repository access and for
+// implementing the task, and the store for durable life-cycle state.
+func Template(p provider.Client, l llm.Client, store *lifecycle.Store) worker.Template {
+	return template{activities: NewActivities(p, l), lifecycle: lifecycle.NewActivities(store)}
 }
 
 // routeFromClassification builds the workflow input from a dispatched

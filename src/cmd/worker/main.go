@@ -16,10 +16,13 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"minas-tirith/internal/config"
 	"minas-tirith/internal/llm"
 	"minas-tirith/internal/provider"
 	"minas-tirith/internal/worker"
+	"minas-tirith/internal/worker/lifecycle"
 	"minas-tirith/internal/worker/taskimplementation"
 	"minas-tirith/internal/worker/userstoryreview"
 )
@@ -71,14 +74,31 @@ func run(cfg *config.WorkerConfig) error {
 		return fmt.Errorf("llm client: %w", err)
 	}
 
+	// Lifecycle state store: one pool per worker for the durable
+	// implementation state. Migrations are embedded in the binary and
+	// applied here; Goose's Postgres session locker makes concurrent
+	// worker startups safe.
+	if cfg.Postgres.DSN == "" {
+		return fmt.Errorf("postgres dsn is required for the lifecycle state store (POSTGRES_DSN)")
+	}
+	pool, err := pgxpool.New(ctx, cfg.Postgres.DSN)
+	if err != nil {
+		return fmt.Errorf("postgres pool: %w", err)
+	}
+	defer pool.Close()
+	if err := lifecycle.Migrate(ctx, pool); err != nil {
+		return fmt.Errorf("lifecycle migrations: %w", err)
+	}
+	lifecycleStore := lifecycle.NewStore(pool)
+
 	// Agent templates register here. A new agent type is a Template
 	// implementation plus one Register call; the worker core and
 	// lifecycle management stay untouched.
 	runner := worker.NewRunner(tc, cfg.Temporal.TaskQueue)
-	if err := runner.Register(userstoryreview.Template(providerClient, llmClient)); err != nil {
+	if err := runner.Register(userstoryreview.Template(providerClient, llmClient, lifecycleStore)); err != nil {
 		return err
 	}
-	if err := runner.Register(taskimplementation.Template(providerClient, llmClient)); err != nil {
+	if err := runner.Register(taskimplementation.Template(providerClient, llmClient, lifecycleStore)); err != nil {
 		return err
 	}
 	if err := runner.Start(); err != nil {
