@@ -1,10 +1,10 @@
 ---
 id: TASK-32
 title: Task implementation life-cycle state management
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-05 12:12'
-updated_date: '2026-12-06 15:56'
+updated_date: '2026-12-06 20:12'
 labels: []
 milestone: m-0
 dependencies: []
@@ -33,16 +33,16 @@ This ticket owns the state model and its durable storage, not the resume workflo
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 A documented, versioned lifecycle state model covers at least: implementation started, awaiting refiner, refiner answer recorded, implementation resumed, ready for review, and terminal failure
-- [ ] #2 The state records the repository and MR or branch identifiers, task id and path, the task commit the implementation started from, the base branch, the implement branch, the current implementation work commit(s), the latest refiner answer commit or comment, and the last update
-- [ ] #3 The state source of truth is chosen and documented with a rationale; the writer, ownership, and update points are explicit; human edits to the MR description and concurrent updates have defined behavior
-- [ ] #4 A provider or package API reads and writes the state with validation; missing, corrupt, unknown-version, or hand-edited state is handled without losing work or creating an inconsistent MR
-- [ ] #5 State survives a worker restart and can be read by a new workflow or event without relying on in-memory workflow state or guessing from branch names alone
-- [ ] #6 A draft MR created by the implementation agent exposes enough state for the TASK-31 resume route to identify the task commit and current work commit and decide whether a refiner answer is pending
-- [ ] #7 Existing draft MRs that carry no state are handled deterministically: ignored or adopted through a documented fallback, never crashing or duplicating work
-- [ ] #8 Tests cover state round-trip, every transition, missing and corrupt and hand-edited state, concurrent updates, and recovery through a restart-like read
-- [ ] #9 A live dev-stack run shows the state written and read on a real draft MR
-- [ ] #10 src/README.md documents the state model, its source of truth, and the lifecycle transitions
+- [x] #1 A documented, versioned lifecycle state model covers at least: implementation started, awaiting refiner, refiner answer recorded, implementation resumed, ready for review, and terminal failure
+- [x] #2 The state records the repository and MR or branch identifiers, task id and path, the task commit the implementation started from, the base branch, the implement branch, the current implementation work commit(s), the latest refiner answer commit or comment, and the last update
+- [x] #3 The state source of truth is chosen and documented with a rationale; the writer, ownership, and update points are explicit; human edits to the MR description and concurrent updates have defined behavior
+- [x] #4 A provider or package API reads and writes the state with validation; missing, corrupt, unknown-version, or hand-edited state is handled without losing work or creating an inconsistent MR
+- [x] #5 State survives a worker restart and can be read by a new workflow or event without relying on in-memory workflow state or guessing from branch names alone
+- [x] #6 A draft MR created by the implementation agent exposes enough state for the TASK-31 resume route to identify the task commit and current work commit and decide whether a refiner answer is pending
+- [x] #7 Existing draft MRs that carry no state are handled deterministically: ignored or adopted through a documented fallback, never crashing or duplicating work
+- [x] #8 Tests cover state round-trip, every transition, missing and corrupt and hand-edited state, concurrent updates, and recovery through a restart-like read
+- [x] #9 A live dev-stack run shows the state written and read on a real draft MR
+- [x] #10 src/README.md documents the state model, its source of truth, and the lifecycle transitions
 <!-- AC:END -->
 
 ## Implementation Plan
@@ -177,3 +177,15 @@ This design is delivered through nine subtasks. Each subtask carries its own acc
 
 Dependency order: 32.1 and 32.2 feed 32.3; 32.3 feeds 32.4; 32.5 and 32.6 follow 32.4; 32.7 builds on 32.3 and 32.4; 32.8 and 32.9 close out after the writers and adoption exist.
 <!-- SECTION:PLAN:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+All nine subtasks are Done: model (32.2), dev Postgres + DSN (32.1), Goose store (32.3), activities/wiring (32.4), implementation writer (32.5), refiner writer (32.6), adoption (32.7), README documentation (32.8), and live dev-stack verification (32.9). The live run captured awaiting_refiner -> refiner_answer_recorded on draft MR !22 (root/BeanieGenie) and exercised adoption deterministically against root/Odin!7.
+<!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Delivered the task implementation life-cycle state model and its durable store. The versioned lifecycle package defines the statuses, validation, declarative transition matrix, content-idempotent transitions, adoption fallback, and the Postgres store that applies each move as one compare-and-swap transaction plus audit row. Goose migrations are embedded and applied at worker startup under a Postgres session lock, with a just recipe for operator status/up/down. Both agents write the state through shared Temporal activities (implementation start and outcome, refiner answer), and src/README.md documents the model, rationale, migrations, API, writers, concurrency, adoption, and downstream consumers. Live verification on the dev stack observed awaiting_refiner and refiner_answer_recorded rows on a real draft MR and a deterministic adoption against root/Odin!7.
+<!-- SECTION:FINAL_SUMMARY:END -->
