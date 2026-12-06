@@ -41,6 +41,12 @@ func newTestEnv(t *testing.T) *testsuite.TestWorkflowEnvironment {
 	for _, a := range tmpl.Activities() {
 		env.RegisterActivityWithOptions(a.Fn, activity.RegisterOptions{Name: a.Name})
 	}
+	// The mocked-activity workflow tests do not exercise the store; the
+	// lifecycle writes succeed without recording anything.
+	env.OnActivity(lifecycle.StartName, mock.Anything, mock.Anything).
+		Return(lifecycle.State{}, nil)
+	env.OnActivity(lifecycle.RecordTransitionName, mock.Anything, mock.Anything, mock.Anything).
+		Return(lifecycle.State{}, nil)
 	return env
 }
 
@@ -49,6 +55,15 @@ func newTestEnv(t *testing.T) *testsuite.TestWorkflowEnvironment {
 // runner registers them with a real Temporal worker.
 func newIntegrationEnv(t *testing.T, p provider.Client, l llm.Client) *testsuite.TestWorkflowEnvironment {
 	t.Helper()
+	return newIntegrationEnvWithLifecycle(t, p, l, newFakeLifecycle())
+}
+
+// newIntegrationEnvWithLifecycle registers the workflow and the production
+// activities, but replaces the lifecycle activity set with fakeLifecycle so
+// a test can observe the writes without a database. The template still
+// builds its nil-store lifecycle set; those activities are filtered out.
+func newIntegrationEnvWithLifecycle(t *testing.T, p provider.Client, l llm.Client, lc *fakeLifecycle) *testsuite.TestWorkflowEnvironment {
+	t.Helper()
 	suite := testsuite.WorkflowTestSuite{}
 	env := suite.NewTestWorkflowEnvironment()
 	tmpl := Template(p, l, nil)
@@ -56,9 +71,25 @@ func newIntegrationEnv(t *testing.T, p provider.Client, l llm.Client) *testsuite
 		env.RegisterWorkflowWithOptions(wf.Fn, workflow.RegisterOptions{Name: wf.Name})
 	}
 	for _, a := range tmpl.Activities() {
+		if isLifecycleActivity(a.Name) {
+			continue
+		}
 		env.RegisterActivityWithOptions(a.Fn, activity.RegisterOptions{Name: a.Name})
 	}
+	env.RegisterActivityWithOptions(lc.Start, activity.RegisterOptions{Name: lifecycle.StartName})
+	env.RegisterActivityWithOptions(lc.RecordTransition, activity.RegisterOptions{Name: lifecycle.RecordTransitionName})
+	env.RegisterActivityWithOptions(lc.Read, activity.RegisterOptions{Name: lifecycle.ReadName})
 	return env
+}
+
+// isLifecycleActivity reports whether name belongs to the shared lifecycle
+// activity set the fake replaces.
+func isLifecycleActivity(name string) bool {
+	switch name {
+	case lifecycle.StartName, lifecycle.RecordTransitionName, lifecycle.ReadName:
+		return true
+	}
+	return false
 }
 
 func commitEvent(added, modified []string) event.Event {
@@ -320,6 +351,7 @@ func TestWorkflowImplementsTask(t *testing.T) {
 		Return(SubmitMergeRequestResult{Number: 1, Title: "mr", URL: "http://fake/mr/1"}, nil)
 
 	env.ExecuteWorkflow(WorkflowName, Input{
+		Provider:   "forgejo",
 		Repository: repo,
 		Branch:     "main",
 		SHA:        commitSHA,
@@ -402,7 +434,7 @@ func TestWorkflowReportsPartialImplementation(t *testing.T) {
 		Return(SubmitMergeRequestResult{Number: 1, Title: "mr", URL: "http://fake/mr/1"}, nil)
 
 	env.ExecuteWorkflow(WorkflowName, Input{
-		Repository: repo, Branch: "main", SHA: commitSHA, TaskPaths: []string{taskPath},
+		Provider: "forgejo", Repository: repo, Branch: "main", SHA: commitSHA, TaskPaths: []string{taskPath},
 	})
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
@@ -452,7 +484,7 @@ func TestWorkflowPartialWithoutChangesKeepsBranch(t *testing.T) {
 		Return(SubmitMergeRequestResult{Number: 1, Title: "mr", URL: "http://fake/mr/1", Draft: true, RefinerCommentID: 7}, nil)
 
 	env.ExecuteWorkflow(WorkflowName, Input{
-		Repository: repo, Branch: "main", SHA: commitSHA, TaskPaths: []string{taskPath},
+		Provider: "forgejo", Repository: repo, Branch: "main", SHA: commitSHA, TaskPaths: []string{taskPath},
 	})
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)

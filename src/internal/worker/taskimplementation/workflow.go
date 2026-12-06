@@ -280,6 +280,9 @@ func TaskImplementationWorkflow(ctx workflow.Context, in Input) (Result, error) 
 		if mergeRequestURL == "" {
 			mergeRequestURL = submission.URL
 		}
+		if err := recordImplementationOutcome(ctx, in, *impl); err != nil {
+			return Result{}, err
+		}
 		outcome := "complete"
 		if !impl.Complete {
 			outcome = "partial"
@@ -494,6 +497,9 @@ func finishImplementation(ctx workflow.Context, in Input, task Task, path string
 		return TaskImplementation{}, fmt.Errorf("create implementation branch for %s: %w", path, err)
 	}
 	result.Branch = branch.Name
+	if err := recordImplementationStarted(ctx, in, task, path, branch.Name); err != nil {
+		return TaskImplementation{}, err
+	}
 
 	if len(impl.Changes) == 0 {
 		// The model could not propose a safe change (typically a partial
