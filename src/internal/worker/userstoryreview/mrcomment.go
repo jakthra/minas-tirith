@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 
 	"minas-tirith/internal/event"
+	"minas-tirith/internal/worker/lifecycle"
 )
 
 // MrCommentWorkflowName is the Temporal workflow type name for the
@@ -586,6 +587,16 @@ func MrCommentProcessorWorkflow(ctx workflow.Context, in MrCommentInput) (MrComm
 			}
 			commentRes.UpdatedFiles = applied.UpdatedFiles
 			commentRes.CommitSHA = applied.CommitSHA
+
+			// The refiner's answer is now committed to the draft MR's
+			// branch. Record it before the response comment so the state
+			// stops reading awaiting_refiner and a resume route never
+			// consumes the same answer twice.
+			if found.IsImplementationDraft && applied.CommitSHA != "" {
+				if err := recordRefinerAnswer(ctx, in, found, rc.ID, applied.CommitSHA); err != nil {
+					return result, err
+				}
+			}
 		}
 
 		// Respond on the MR with what changed and why, so a later run
@@ -616,6 +627,30 @@ func MrCommentProcessorWorkflow(ctx workflow.Context, in MrCommentInput) (MrComm
 	result.ResponsePosted = true
 	result.Status = runStatus(classifications, len(result.UpdatedFiles), found.IsImplementationDraft)
 	return result, nil
+}
+
+// recordRefinerAnswer records that the refiner answered a draft
+// implementation's hand-off: the answer commit is on the implement/*
+// branch and the answered comment is the hand-off. The lifecycle store
+// compares the transition against the row and applies it atomically, so
+// a replay with the same commit and comment is a no-op and an illegal
+// move fails the activity with a clear error.
+func recordRefinerAnswer(ctx workflow.Context, in MrCommentInput, found FindRefinementOutput, commentID int64, commit string) error {
+	key := lifecycle.Key{
+		Provider:        in.Provider,
+		Repository:      in.Repository,
+		ImplementBranch: found.RefinementBranch,
+	}
+	var state lifecycle.State
+	if err := workflow.ExecuteActivity(ctx, lifecycle.RecordTransitionName, key, lifecycle.Transition{
+		To:                     lifecycle.StatusRefinerAnswerRecorded,
+		RefinerAnswerCommit:    commit,
+		RefinerAnswerCommentID: commentID,
+		At:                     workflow.Now(ctx),
+	}).Get(ctx, &state); err != nil {
+		return fmt.Errorf("record refiner answer for %s: %w", key, err)
+	}
+	return nil
 }
 
 // maxCommentInterpretationAttempts bounds how often one comment is

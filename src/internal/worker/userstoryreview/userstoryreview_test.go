@@ -34,16 +34,7 @@ func newTestEnv(t *testing.T) (*testsuite.TestWorkflowEnvironment, *provider.Fak
 // (a fake, or a fake failing one operation).
 func newTestEnvWithClients(t *testing.T, p provider.Client, l llm.Client) *testsuite.TestWorkflowEnvironment {
 	t.Helper()
-	suite := testsuite.WorkflowTestSuite{}
-	env := suite.NewTestWorkflowEnvironment()
-	tmpl := Template(p, l, nil)
-	for _, wf := range tmpl.Workflows() {
-		env.RegisterWorkflowWithOptions(wf.Fn, workflow.RegisterOptions{Name: wf.Name})
-	}
-	for _, a := range tmpl.Activities() {
-		env.RegisterActivityWithOptions(a.Fn, activity.RegisterOptions{Name: a.Name})
-	}
-	return env
+	return newTestEnvWithLifecycle(t, p, l, newFakeLifecycle())
 }
 
 // newTestEnvWithMocks registers the workflow with mocked activities

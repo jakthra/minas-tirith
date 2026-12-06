@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/mock"
 	"go.temporal.io/sdk/temporal"
@@ -22,6 +23,7 @@ import (
 	"minas-tirith/internal/event"
 	"minas-tirith/internal/llm"
 	"minas-tirith/internal/provider"
+	"minas-tirith/internal/worker/lifecycle"
 )
 
 // The refinement scenario the comment-loop tests arrange on the fake
@@ -1787,7 +1789,16 @@ func TestMrCommentWorkflowImplementationHandOff(t *testing.T) {
 	}
 	lf := llm.NewFake(interpretReply(ClassificationSummary,
 		"I answered the hand-off: the refiner records its answer in the task file.", update))
-	env := newTestEnvWithClients(t, pf, lf)
+	lc := newFakeLifecycle()
+	key := seedImplementation(t, lc, implementationBranch, lifecycle.Transition{
+		To:               lifecycle.StatusAwaitingRefiner,
+		MRNumber:         mrNumber,
+		MRURL:            "http://localhost:3000/" + mrRepo + "/pulls/1",
+		WorkCommits:      []string{"8ef0de217a1823ebe9e4afffe7ff1dce0912f1c0"},
+		HandOffCommentID: 500,
+		At:               time.Now(),
+	})
+	env := newTestEnvWithLifecycle(t, pf, lf, lc)
 
 	in := commentInput(500, implementationHandOff)
 	in.MRTitle = implementationMRTitle
@@ -1814,6 +1825,37 @@ func TestMrCommentWorkflowImplementationHandOff(t *testing.T) {
 	}
 	if result.RefinementBranch != implementationBranch {
 		t.Errorf("RefinementBranch = %q, want %q", result.RefinementBranch, implementationBranch)
+	}
+
+	// AC1: the answer commit and the hand-off comment it answers moved
+	// the state from awaiting_refiner to refiner_answer_recorded.
+	transitions := lc.transitionsSnapshot()
+	if len(transitions) != 1 {
+		t.Fatalf("lifecycle transitions = %d, want 1", len(transitions))
+	}
+	got := transitions[0]
+	if got.Key != key {
+		t.Errorf("transition key = %+v, want %+v", got.Key, key)
+	}
+	if got.Transition.To != lifecycle.StatusRefinerAnswerRecorded {
+		t.Errorf("transition = %s, want %s", got.Transition.To, lifecycle.StatusRefinerAnswerRecorded)
+	}
+	if got.Transition.RefinerAnswerCommit != result.CommitSHA {
+		t.Errorf("answer commit = %q, want %q", got.Transition.RefinerAnswerCommit, result.CommitSHA)
+	}
+	if got.Transition.RefinerAnswerCommentID != 500 {
+		t.Errorf("answer comment = %d, want 500", got.Transition.RefinerAnswerCommentID)
+	}
+	state, err := lc.Read(t.Context(), key)
+	if err != nil {
+		t.Fatalf("read lifecycle state: %v", err)
+	}
+	if state.Status != lifecycle.StatusRefinerAnswerRecorded {
+		t.Errorf("lifecycle status = %s, want %s", state.Status, lifecycle.StatusRefinerAnswerRecorded)
+	}
+	if state.RefinerAnswerCommit != result.CommitSHA || state.RefinerAnswerCommentID != 500 {
+		t.Errorf("recorded answer = %q/%d, want %q/500",
+			state.RefinerAnswerCommit, state.RefinerAnswerCommentID, result.CommitSHA)
 	}
 
 	// The answer landed on the draft MR's implement/* branch; the base
@@ -1872,6 +1914,53 @@ func TestMrCommentWorkflowImplementationHandOff(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("response comment misses %q:\n%s", want, body)
 		}
+	}
+}
+
+func TestMrCommentWorkflowRefinerAnswerIllegalTransition(t *testing.T) {
+	// AC3: a state that cannot move to refiner_answer_recorded fails the
+	// run with the graph's clear error instead of writing a coerced state
+	// or posting a success response.
+	pf := newImplementationHandOffFake(t)
+	update := TicketUpdate{
+		Path:          implementationTaskPath,
+		Content:       ticketFile(30, "Fix the refiner hand-off", implementationTaskAnswered),
+		ChangeSummary: "Recorded the answer in the task.",
+	}
+	lf := llm.NewFake(interpretReply(ClassificationSummary, "Answered the hand-off.", update))
+	lc := newFakeLifecycle()
+	seedImplementation(t, lc, implementationBranch, lifecycle.Transition{
+		To:          lifecycle.StatusReadyForReview,
+		MRNumber:    mrNumber,
+		MRURL:       "http://localhost:3000/" + mrRepo + "/pulls/1",
+		WorkCommits: []string{"8ef0de217a1823ebe9e4afffe7ff1dce0912f1c0"},
+		At:          time.Now(),
+	})
+	env := newTestEnvWithLifecycle(t, pf, lf, lc)
+
+	in := commentInput(500, implementationHandOff)
+	in.MRTitle = implementationMRTitle
+	env.ExecuteWorkflow(MrCommentWorkflow, in)
+
+	err := env.GetWorkflowError()
+	if err == nil || !strings.Contains(err.Error(), "illegal transition") {
+		t.Fatalf("error = %v, want illegal transition", err)
+	}
+	state, err := lc.Read(t.Context(), lifecycle.Key{
+		Provider: "forgejo", Repository: mrRepo, ImplementBranch: implementationBranch,
+	})
+	if err != nil {
+		t.Fatalf("read lifecycle state: %v", err)
+	}
+	if state.Status != lifecycle.StatusReadyForReview {
+		t.Errorf("status after refused transition = %s, want %s", state.Status, lifecycle.StatusReadyForReview)
+	}
+	comments, err := pf.ListMergeRequestComments(t.Context(), mrRepo, mrNumber)
+	if err != nil {
+		t.Fatalf("ListMergeRequestComments: %v", err)
+	}
+	if len(comments) != 1 {
+		t.Errorf("comments = %d, want only the hand-off (no success response after the failed write)", len(comments))
 	}
 }
 

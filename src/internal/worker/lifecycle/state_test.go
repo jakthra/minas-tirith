@@ -431,6 +431,27 @@ func TestApplyIsIdempotentByContent(t *testing.T) {
 	}
 }
 
+func TestRefinerAnswerReplayIsNoOp(t *testing.T) {
+	tr := Transition{
+		To:                     StatusRefinerAnswerRecorded,
+		RefinerAnswerCommit:    "answer1",
+		RefinerAnswerCommentID: 71,
+		At:                     testAt.Add(2 * time.Minute),
+	}
+	answered := mustApply(t, awaitingState(t), tr)
+
+	replay, changed, err := answered.Apply(tr)
+	if err != nil {
+		t.Fatalf("replay refiner answer: %v", err)
+	}
+	if changed {
+		t.Fatal("replayed refiner answer reported a change")
+	}
+	if !reflect.DeepEqual(replay, answered) {
+		t.Fatalf("replay changed the state: %+v -> %+v", answered, replay)
+	}
+}
+
 func TestApplySameStatusWithDifferentPayloadIsIllegal(t *testing.T) {
 	first := awaitingState(t)
 	tr := transitionFor(t, StatusAwaitingRefiner)
