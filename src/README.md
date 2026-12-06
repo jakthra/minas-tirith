@@ -139,6 +139,30 @@ automatically when `WATCHED_CONFIG` is unset — no flags, no env. It is
 a development convenience only: point `WATCHED_CONFIG` at your own file
 for anything else, and change the secret before any real use.
 
+### Web UI
+
+The [`web/`](../web) directory holds a small NestJS application that
+serves the operator UI as server-rendered HTML — no separate SPA build.
+It has one page today, **Watched repositories** at the default route
+(`/`), behind a persistent left-hand navigation bar. The page lists the
+project names from the same watched-repositories config the listener
+uses; it is read-only, and it never renders webhook secrets or access
+tokens from that config.
+
+```sh
+cd web
+npm install
+npm run start   # http://localhost:3001
+```
+
+The page reads `WATCHED_CONFIG` when set and otherwise falls back to
+this directory's [`watched.yaml`](watched.yaml), so it shows the same
+development repositories as the listener with no extra setup. An empty
+config shows an empty state, and an unreadable or unparsable one shows a
+clear error state instead of crashing. Run the web tests with
+`npm test` (or `just test-web` from the repository root); the Go test
+suite stays `just test`.
+
 ### Installer
 
 `cmd/install` onboards a repository interactively, so connecting a

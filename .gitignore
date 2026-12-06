@@ -3,3 +3,9 @@
 # Local development configuration: secrets and overrides live in
 # src/.env (src/.env.example is the committed template).
 /src/.env
+
+# Web UI dependencies and build output.
+/web/node_modules/
+/web/dist/
+/web/coverage/
+/web/*.tsbuildinfo

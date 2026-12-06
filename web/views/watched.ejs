@@ -1,0 +1,47 @@
+<%- include('partials/header', { title: 'Watched repositories', active: 'watched' }) %>
+<main class="content">
+  <header class="page-head">
+    <h1>Watched repositories</h1>
+    <p class="lead">Every project the listener accepts webhooks for. Read-only for now.</p>
+  </header>
+
+  <% if (status === 'ok') { %>
+    <p class="tally">
+      <span class="tally__count"><%= repositories.length %></span>
+      watched <%= repositories.length === 1 ? 'repository' : 'repositories' %>
+    </p>
+    <section class="register" aria-label="Watched repositories">
+      <ul class="register__list">
+        <% repositories.forEach((repository) => { %>
+          <li class="register__row">
+            <span class="register__name"><%= repository.project %></span>
+          </li>
+        <% }) %>
+      </ul>
+    </section>
+  <% } else if (status === 'empty') { %>
+    <div class="state">
+      <h2>No watched repositories</h2>
+      <p>
+        The watched-repositories config is empty. Run
+        <code>go run ./cmd/install</code> from <code>src/</code> to onboard a
+        repository.
+      </p>
+    </div>
+  <% } else { %>
+    <div class="state state--error">
+      <h2>Could not load watched repositories</h2>
+      <p><%= message %></p>
+      <p>
+        Check the config file shown below, fix the YAML, then
+        <a href="/">reload this page</a>.
+      </p>
+    </div>
+  <% } %>
+
+  <p class="config">
+    <span class="config__label">Watched config</span>
+    <code><%= configPath %></code>
+  </p>
+</main>
+<%- include('partials/footer') %>

@@ -9,6 +9,17 @@ default:
 test:
     go test ./...
 
+# Run the web UI test suite (NestJS).
+[working-directory('web')]
+test-web:
+    npm test
+
+# Run the operator web UI on http://localhost:3001 (reads src/watched.yaml
+# unless WATCHED_CONFIG points elsewhere).
+[working-directory('web')]
+run-web:
+    npm run start
+
 # Onboard the dev template repository to the running listener (see README).
 [working-directory('src')]
 install-dev:

@@ -1,0 +1,21 @@
+[
+ {
+  "shape": "app screen",
+  "theme": "furrow",
+  "axes": "light/grotesk-sans/warm",
+  "hero": "none (app screen)",
+  "nav": "paper sidebar, wordmark over one active register link",
+  "footer": "none",
+  "imagery": "none",
+  "photos": [],
+  "entry": "2026-12-06",
+  "fingerprint": "app screen / sidebar shell / ruled register / light paper / grotesk sans / warm accent",
+  "sections": "page head, tally, watched register, config foot; empty and error states",
+  "signature": "the watched register with a tangerine head rule",
+  "waived": [],
+  "prompt": "apply the furrow theme to the recently added site",
+  "scope": "app",
+  "date": "2026-12-06",
+  "mode": "build"
+ }
+]

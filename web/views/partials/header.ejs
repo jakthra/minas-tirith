@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="Watched repositories the Minas Tirith listener accepts webhooks for."
+    />
+    <title><%= title %> | Minas Tirith</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Red+Hat+Display:wght@600&family=Red+Hat+Text:wght@400;500&family=Red+Hat+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="layout">
+      <nav class="sidebar" aria-label="Main navigation">
+        <div class="brand">
+          <span class="brand__name">Minas Tirith</span>
+          <span class="brand__rule" aria-hidden="true"></span>
+        </div>
+        <ul class="nav-list">
+          <li>
+            <a
+              href="/"
+              class="nav-link <%= active === 'watched' ? 'active' : '' %>"
+              <%- active === 'watched' ? 'aria-current="page"' : '' %>
+            >Watched repositories</a>
+          </li>
+        </ul>
+      </nav>
+      <div class="page">

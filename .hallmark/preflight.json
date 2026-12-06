@@ -1,0 +1,22 @@
+{
+  "scanned": "2026-12-06",
+  "findings": {
+    "fonts": "System UI stack in web/public/styles.css; Red Hat Display/Text/Mono introduced by the Furrow theme",
+    "palette": "Ad-hoc CSS variables in web/public/styles.css; Furrow OKLCH tokens written to web/public/tokens.css",
+    "motion": "Short CSS color transitions; prefers-reduced-motion fallback in web/public/base.css",
+    "spacing": "Furrow scaffold space scale in web/public/tokens.css",
+    "framework": "NestJS 12 with Express and EJS views, served from web/"
+  },
+  "preserve": [
+    "GET / watched repositories route and controller",
+    "WatchedConfigService and its secret/token boundary",
+    "EJS templates and tests",
+    "The ticket's persistent left-hand navigation bar"
+  ],
+  "introduce": [
+    "Furrow theme tokens and Red Hat faces",
+    "Ruled watched register with a tangerine head rule",
+    "Clearer empty and error recovery states",
+    "Parse errors that do not quote config secrets or tokens"
+  ]
+}
