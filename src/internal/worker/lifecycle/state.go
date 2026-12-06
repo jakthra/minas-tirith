@@ -1,6 +1,6 @@
 // Package lifecycle is the provider-independent state model of one task
 // implementation's life cycle: the versioned State, its validation, the
-// implementation Key, the state machine that defines legal moves, and the
+// implementation Key, the declarative transition graph, and the
 // content-idempotent business transitions that move it.
 //
 // The package is pure — it imports no provider, database, or workflow
@@ -59,16 +59,16 @@ var AllStatuses = []Status{
 	StatusTerminalFailure,
 }
 
-// Valid reports whether s is a status the life-cycle machine declares.
+// Valid reports whether s is a status the life-cycle graph declares.
 func (s Status) Valid() bool {
-	return Lifecycle.Has(s)
+	return validStatus(s)
 }
 
-// Terminal reports whether s ends the life cycle: the machine declares it
+// Terminal reports whether s ends the life cycle: the graph declares it
 // with no outgoing edge. The row still persists after a terminal status;
 // only further transitions stop.
 func (s Status) Terminal() bool {
-	return Lifecycle.Terminal(s)
+	return terminalStatus(s)
 }
 
 // Sentinel errors the store and activities classify a failure by. Every
@@ -81,7 +81,7 @@ var (
 	// ErrInvalidState is a State that is missing a required field or is
 	// internally inconsistent.
 	ErrInvalidState = errors.New("lifecycle: invalid state")
-	// ErrIllegalTransition is a transition the state machine does not
+	// ErrIllegalTransition is a transition the life-cycle graph does not
 	// allow from the current status.
 	ErrIllegalTransition = errors.New("lifecycle: illegal transition")
 )

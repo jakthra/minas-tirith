@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -9,9 +10,9 @@ import (
 // This file holds the business side of a transition: the payload that
 // one cause records and Apply, the pure function that applies it to a
 // validated state. The legal moves themselves live in machine.go; Apply
-// asks the machine and refuses any move it does not allow. The store
-// wraps Apply in a compare-and-swap transaction; workflow and activity
-// code never changes a status directly.
+// refuses any move the graph does not allow. The store wraps Apply in a
+// compare-and-swap transaction; workflow and activity code never changes
+// a status directly.
 
 // Transition is one requested move between statuses together with the
 // fields that move records. A transition carries only the fields its
@@ -45,10 +46,10 @@ type Transition struct {
 // target status and every field's payload value is already recorded, it
 // returns s unchanged with changed=false, so a retried activity that
 // replays the same transition is safe. Otherwise the move must be legal
-// in the state machine (machine.go); an illegal move returns
-// ErrIllegalTransition and is never coerced. The returned state is
-// validated, so a transition that
-// would produce an inconsistent state fails instead of being written.
+// in the life-cycle graph; an illegal move returns ErrIllegalTransition
+// and is never coerced. The returned state is validated, so a transition
+// that would produce an inconsistent state fails instead of being
+// written.
 func (s State) Apply(t Transition) (State, bool, error) {
 	if err := s.Validate(); err != nil {
 		return s, false, err
@@ -56,11 +57,8 @@ func (s State) Apply(t Transition) (State, bool, error) {
 	if s.Status == t.To && alreadyApplied(s, t) {
 		return s, false, nil
 	}
-	if !LegalTransition(s.Status, t.To) {
+	if !canMove(s.Status, t.To) {
 		return s, false, fmt.Errorf("%w: %s -> %s", ErrIllegalTransition, s.Status, t.To)
-	}
-	if err := s.validateTransition(t); err != nil {
-		return s, false, err
 	}
 
 	next := s
@@ -106,7 +104,7 @@ func alreadyApplied(s State, t Transition) bool {
 		return false
 	}
 	for _, commit := range t.WorkCommits {
-		if !containsCommit(s.WorkCommits, commit) {
+		if !slices.Contains(s.WorkCommits, commit) {
 			return false
 		}
 	}
@@ -125,75 +123,16 @@ func alreadyApplied(s State, t Transition) bool {
 	return true
 }
 
-// validateTransition checks the payload t must carry for its target,
-// allowing values the state already holds to stand in for values t omits.
-func (s State) validateTransition(t Transition) error {
-	if t.At.IsZero() {
-		return fmt.Errorf("%w: transition time is required", ErrInvalidState)
-	}
-	if err := validateCommits("work commit", t.WorkCommits); err != nil {
-		return err
-	}
-	switch t.To {
-	case StatusAwaitingRefiner:
-		if s.MRNumber == 0 && t.MRNumber == 0 {
-			return fmt.Errorf("%w: %s requires a merge request", ErrInvalidState, t.To)
-		}
-		if strings.TrimSpace(s.MRURL) == "" && strings.TrimSpace(t.MRURL) == "" {
-			return fmt.Errorf("%w: %s requires a merge request", ErrInvalidState, t.To)
-		}
-		if len(s.WorkCommits) == 0 && len(t.WorkCommits) == 0 {
-			return fmt.Errorf("%w: %s requires a work commit", ErrInvalidState, t.To)
-		}
-		if s.HandOffCommentID == 0 && t.HandOffCommentID == 0 {
-			return fmt.Errorf("%w: %s requires a hand-off comment", ErrInvalidState, t.To)
-		}
-	case StatusReadyForReview:
-		if s.MRNumber == 0 && t.MRNumber == 0 {
-			return fmt.Errorf("%w: %s requires a merge request", ErrInvalidState, t.To)
-		}
-		if strings.TrimSpace(s.MRURL) == "" && strings.TrimSpace(t.MRURL) == "" {
-			return fmt.Errorf("%w: %s requires a merge request", ErrInvalidState, t.To)
-		}
-		if len(s.WorkCommits) == 0 && len(t.WorkCommits) == 0 {
-			return fmt.Errorf("%w: %s requires a work commit", ErrInvalidState, t.To)
-		}
-	case StatusRefinerAnswerRecorded:
-		if strings.TrimSpace(t.RefinerAnswerCommit) == "" {
-			return fmt.Errorf("%w: %s requires the refiner answer commit", ErrInvalidState, t.To)
-		}
-		if t.RefinerAnswerCommentID == 0 {
-			return fmt.Errorf("%w: %s requires the refiner answer comment id", ErrInvalidState, t.To)
-		}
-	case StatusTerminalFailure:
-		if strings.TrimSpace(t.FailureReason) == "" {
-			return fmt.Errorf("%w: %s requires a failure reason", ErrInvalidState, t.To)
-		}
-	}
-	return nil
-}
-
 // mergeCommits appends the commits not already present, preserving order.
 func mergeCommits(existing, added []string) []string {
 	if len(added) == 0 {
 		return existing
 	}
-	merged := make([]string, len(existing), len(existing)+len(added))
-	copy(merged, existing)
+	merged := slices.Clone(existing)
 	for _, commit := range added {
-		if !containsCommit(merged, commit) {
+		if !slices.Contains(merged, commit) {
 			merged = append(merged, commit)
 		}
 	}
 	return merged
-}
-
-// containsCommit reports whether commits contains commit.
-func containsCommit(commits []string, commit string) bool {
-	for _, c := range commits {
-		if c == commit {
-			return true
-		}
-	}
-	return false
 }

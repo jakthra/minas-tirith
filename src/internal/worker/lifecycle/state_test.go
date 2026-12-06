@@ -281,26 +281,44 @@ func TestValidateRejectsInvalidStates(t *testing.T) {
 	}
 }
 
-// --- Transition matrix ---
+// --- Transition graph ---
 
-func TestTransitionMatrix(t *testing.T) {
+func TestTransitionGraph(t *testing.T) {
 	want := map[Status][]Status{
-		StatusImplementationStarted: {StatusAwaitingRefiner, StatusReadyForReview},
+		StatusImplementationStarted: {StatusReadyForReview, StatusAwaitingRefiner},
 		StatusAwaitingRefiner:       {StatusRefinerAnswerRecorded},
 		StatusRefinerAnswerRecorded: {StatusImplementationResumed},
-		StatusImplementationResumed: {StatusAwaitingRefiner, StatusReadyForReview, StatusTerminalFailure},
-		StatusReadyForReview:        {},
-		StatusTerminalFailure:       {},
+		StatusImplementationResumed: {StatusReadyForReview, StatusAwaitingRefiner, StatusTerminalFailure},
+		StatusReadyForReview:        nil,
+		StatusTerminalFailure:       nil,
 	}
-	if got := LegalTransitions(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("matrix = %+v, want %+v", got, want)
+	if !reflect.DeepEqual(transitions, want) {
+		t.Fatalf("graph = %+v, want %+v", transitions, want)
+	}
+	if len(transitions) != len(AllStatuses) {
+		t.Errorf("graph has %d statuses, AllStatuses has %d", len(transitions), len(AllStatuses))
+	}
+	for _, status := range AllStatuses {
+		if _, ok := transitions[status]; !ok {
+			t.Errorf("status %s is missing from the graph", status)
+		}
+	}
+	for from, targets := range transitions {
+		if canMove(from, from) {
+			t.Errorf("%s is reentrant", from)
+		}
+		for _, to := range targets {
+			if !to.Valid() {
+				t.Errorf("%s -> %s: target is not a declared status", from, to)
+			}
+		}
 	}
 	for _, from := range AllStatuses {
 		for _, to := range AllStatuses {
-			if LegalTransition(from, to) && to == StatusImplementationStarted {
+			if canMove(from, to) && to == StatusImplementationStarted {
 				t.Errorf("%s -> %s: implementation_started is not a transition target", from, to)
 			}
-			if from.Terminal() && LegalTransition(from, to) {
+			if from.Terminal() && canMove(from, to) {
 				t.Errorf("terminal status %s has outgoing transition to %s", from, to)
 			}
 		}
@@ -308,8 +326,7 @@ func TestTransitionMatrix(t *testing.T) {
 }
 
 func TestEveryLegalTransitionApplies(t *testing.T) {
-	movements := LegalTransitions()
-	for from, targets := range movements {
+	for from, targets := range transitions {
 		for _, to := range targets {
 			t.Run(string(from)+"_to_"+string(to), func(t *testing.T) {
 				src := stateInStatus(t, from)
@@ -335,7 +352,7 @@ func TestEveryLegalTransitionApplies(t *testing.T) {
 func TestEveryIllegalTransitionRefused(t *testing.T) {
 	for _, from := range AllStatuses {
 		for _, to := range AllStatuses {
-			if from == to || LegalTransition(from, to) {
+			if from == to || canMove(from, to) {
 				continue
 			}
 			t.Run(string(from)+"_to_"+string(to), func(t *testing.T) {
