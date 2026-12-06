@@ -55,6 +55,15 @@ const (
 // filters on it; findRefinement re-verifies through the provider.
 const RefinementTitlePrefix = "Refine "
 
+// ImplementationDraftTitlePrefix prefixes the title of every draft
+// implementation merge request the implementation agent opens when it
+// cannot fulfill a task (see taskimplementation.buildMergeRequestTitle).
+// Such an MR carries a refiner hand-off comment with the open questions;
+// the comment trigger accepts it so the refiner can answer them on the
+// MR's implement/* branch. Complete implementation MRs are titled
+// "Implement ..." without "(draft)" and never start the loop.
+const ImplementationDraftTitlePrefix = "Implement (draft) "
+
 // AgentResponseMarker prefixes every comment the refinement agent
 // posts on a merge request. The comment trigger declines events whose
 // body carries it, so the agent never picks up its own responses, and
@@ -99,6 +108,11 @@ type MrCommentInput struct {
 	// — the FindRefinement activity resolves the review's actual comments
 	// through the provider API.
 	ReviewEvent bool `json:"review_event,omitempty"`
+	// Implementation marks a run on a draft implementation merge request:
+	// the comment is the implementation agent's refiner hand-off, and the
+	// file the run refines is the task the MR implements. The processor
+	// sets it from FindRefinement; the event trigger never does.
+	Implementation bool `json:"implementation,omitempty"`
 }
 
 // Validate reports whether the payload identifies a processable comment.
@@ -171,11 +185,13 @@ type MrCommentResult struct {
 // start the comment loop:
 //
 //   - non-comment events and comments without a merge request payload;
-//   - comments on merge requests the refinement agent did not create —
-//     every refinement MR is titled "Refine ..." (buildMRTitle), so
-//     any other title is a user's own MR and out of scope (the cheap,
-//     trigger-side half of the agent-MR filter; findRefinement
-//     re-verifies through the provider before any ticket is touched);
+//   - comments on merge requests the agents did not create — a
+//     refinement MR is titled "Refine ..." and a draft implementation
+//     MR is titled "Implement (draft) ...", so any other title is a
+//     user's own MR (or a complete implementation, which never involves
+//     the refiner) and out of scope (the cheap, trigger-side half of the
+//     agent-MR filter; findRefinement re-verifies through the provider
+//     before any file is touched);
 //   - comments carrying the agent response marker: the agent's own
 //     responses, which the loop must never pick up again.
 //
@@ -193,7 +209,7 @@ func MrCommentInputFromEvent(ev event.Event) (any, bool) {
 	if !c.Review && strings.TrimSpace(c.Body) == "" {
 		return nil, false
 	}
-	if !IsRefinementTitle(c.MR.Title) {
+	if !IsAgentMergeRequestTitle(c.MR.Title) {
 		return nil, false
 	}
 	if IsAgentResponse(c.Body) {
@@ -222,6 +238,23 @@ func MrCommentInputFromEvent(ev event.Event) (any, bool) {
 // "Refine ..." (see buildMRTitle).
 func IsRefinementTitle(title string) bool {
 	return strings.HasPrefix(strings.TrimSpace(title), RefinementTitlePrefix)
+}
+
+// IsImplementationDraftTitle reports whether a merge request title matches
+// the implementation agent's draft pattern: a task it could not fulfill
+// is submitted as "Implement (draft) <TASK-ID>: <title>". A complete
+// implementation is titled "Implement <TASK-ID>: <title>" and is not a
+// refiner hand-off.
+func IsImplementationDraftTitle(title string) bool {
+	return strings.HasPrefix(strings.TrimSpace(title), ImplementationDraftTitlePrefix)
+}
+
+// IsAgentMergeRequestTitle reports whether a merge request title is a
+// merge request one of the backlog agents opened and whose comments the
+// refinement agent may act on: a refinement MR or a draft implementation
+// MR with a refiner hand-off.
+func IsAgentMergeRequestTitle(title string) bool {
+	return IsRefinementTitle(title) || IsImplementationDraftTitle(title)
 }
 
 // IsAgentResponse reports whether a comment body is (carries) the
@@ -411,12 +444,13 @@ func MrCommentProcessorWorkflow(ctx workflow.Context, in MrCommentInput) (MrComm
 		RefinementWorkflowIDPrefix: found.RefinementWorkflowIDPrefix,
 	}
 
-	if !found.IsRefinement {
-		// The MR title matched the refinement pattern but the MR is not
-		// one of the agent's: nothing to do, and not a failure.
-		logger.Info("comment is not on an agent refinement merge request; ignoring",
+	if !found.IsRefinement && !found.IsImplementationDraft {
+		// The MR title matched an agent pattern but the MR is not one
+		// the agent created (or it is a complete implementation): nothing
+		// to do, and not a failure.
+		logger.Info("comment is not on an agent merge request the refiner may act on; ignoring",
 			"repository", in.Repository, "mr", in.MRNumber)
-		result.Status = "merge request is not a refinement created by the agent"
+		result.Status = "merge request is not an agent merge request the refiner may act on"
 		return result, nil
 	}
 	if found.AlreadyProcessed {
@@ -450,19 +484,23 @@ func MrCommentProcessorWorkflow(ctx workflow.Context, in MrCommentInput) (MrComm
 		commentIn.PositionFile = rc.PositionFile
 		commentIn.PositionLine = rc.PositionLine
 		commentIn.ReviewEvent = false
+		commentIn.Implementation = found.IsImplementationDraft
 		logger.Info("processing mr comment",
 			"repository", in.Repository, "mr", in.MRNumber, "comment", rc.ID,
-			"position_file", rc.PositionFile, "pending", len(found.Comments))
+			"position_file", rc.PositionFile, "implementation", commentIn.Implementation,
+			"pending", len(found.Comments))
 
-		// The MR's tickets as they exist right now: their current content
-		// is what the interpretation updates.
+		// The files the comment refines as they exist right now: the
+		// refinement MR's tickets, or the draft implementation MR's task.
+		// Their current content is what the interpretation updates.
 		var tickets []RefinementTicket
 		if err := workflow.ExecuteActivity(ctx, CollectTicketsName, CollectTicketsInput{
 			Repository:       in.Repository,
 			RefinementBranch: found.RefinementBranch,
 			BaseBranch:       found.BaseBranch,
+			Paths:            found.TaskPaths,
 		}).Get(ctx, &tickets); err != nil {
-			return result, fmt.Errorf("collect tickets from %s: %w", found.RefinementBranch, err)
+			return result, fmt.Errorf("collect files to refine from %s: %w", found.RefinementBranch, err)
 		}
 
 		// Interpret the comment against those tickets with the LLM, then
@@ -487,6 +525,7 @@ func MrCommentProcessorWorkflow(ctx workflow.Context, in MrCommentInput) (MrComm
 				},
 				Tickets:         tickets,
 				ValidationError: validationErr,
+				Implementation:  found.IsImplementationDraft,
 			}).Get(ctx, &interpretation); err != nil {
 				return result, fmt.Errorf("interpret comment %d: %w", rc.ID, err)
 			}
@@ -529,11 +568,12 @@ func MrCommentProcessorWorkflow(ctx workflow.Context, in MrCommentInput) (MrComm
 			// one.
 			var applied ApplyTicketUpdatesResult
 			if err := workflow.ExecuteActivity(ctx, ApplyTicketUpdatesName, ApplyTicketUpdatesInput{
-				Repository: in.Repository,
-				MRNumber:   in.MRNumber,
-				Branch:     found.RefinementBranch,
-				CommentID:  rc.ID,
-				Updates:    updates,
+				Repository:     in.Repository,
+				MRNumber:       in.MRNumber,
+				Branch:         found.RefinementBranch,
+				CommentID:      rc.ID,
+				Updates:        updates,
+				Implementation: found.IsImplementationDraft,
 			}).Get(ctx, &applied); err != nil {
 				// Applying failed (a provider problem, or a ticket that
 				// changed under the run). Leave an answer on the MR before
@@ -574,7 +614,7 @@ func MrCommentProcessorWorkflow(ctx workflow.Context, in MrCommentInput) (MrComm
 
 	result.Processed = true
 	result.ResponsePosted = true
-	result.Status = runStatus(classifications, len(result.UpdatedFiles))
+	result.Status = runStatus(classifications, len(result.UpdatedFiles), found.IsImplementationDraft)
 	return result, nil
 }
 
@@ -651,13 +691,20 @@ func validatedUpdates(interpretation CommentInterpretation, tickets []Refinement
 }
 
 // classificationStatus summarizes one processed comment.
-func classificationStatus(classification string, updated int) string {
+func classificationStatus(classification string, updated int, implementation bool) string {
+	target := "ticket(s)"
+	if implementation {
+		target = "task(s)"
+	}
 	switch classification {
 	case ClassificationInline:
-		return fmt.Sprintf("inline feedback applied to %d ticket(s)", updated)
+		return fmt.Sprintf("inline feedback applied to %d %s", updated, target)
 	case ClassificationSummary:
-		return fmt.Sprintf("summary feedback applied to %d ticket(s)", updated)
+		return fmt.Sprintf("summary feedback applied to %d %s", updated, target)
 	default:
+		if implementation {
+			return "no task changes needed"
+		}
 		return "no ticket changes needed"
 	}
 }
@@ -666,9 +713,9 @@ func classificationStatus(classification string, updated int) string {
 // processed (and, for a single-comment run, that comment's update
 // count): one comment keeps the per-comment classification status;
 // several read as a count.
-func runStatus(classifications []string, updated int) string {
+func runStatus(classifications []string, updated int, implementation bool) string {
 	if len(classifications) == 1 {
-		return classificationStatus(classifications[0], updated)
+		return classificationStatus(classifications[0], updated, implementation)
 	}
 	counts := make(map[string]int, len(classifications))
 	for _, c := range classifications {
@@ -698,11 +745,23 @@ func buildResponseComment(in MrCommentInput, interpretation CommentInterpretatio
 	}
 	switch interpretation.Classification {
 	case ClassificationInline:
-		intro += " Your comment reads as feedback on specific tickets, so I updated the ticket files it targets."
+		if in.Implementation {
+			intro += " Your comment reads as feedback on the task this draft implementation carries, so I updated the task file."
+		} else {
+			intro += " Your comment reads as feedback on specific tickets, so I updated the ticket files it targets."
+		}
 	case ClassificationSummary:
-		intro += " Your comment reads as feedback on the overall refinement, so I updated the tickets accordingly."
+		if in.Implementation {
+			intro += " Your comment answers the implementation hand-off, so I updated the task so the implementation can be completed."
+		} else {
+			intro += " Your comment reads as feedback on the overall refinement, so I updated the tickets accordingly."
+		}
 	case ClassificationNone:
-		intro += " I did not read your comment as ticket feedback, so I changed nothing."
+		if in.Implementation {
+			intro += " I did not read your comment as a change to the task, so I changed nothing."
+		} else {
+			intro += " I did not read your comment as ticket feedback, so I changed nothing."
+		}
 	}
 	fmt.Fprintf(&b, "%s\n\n", intro)
 
@@ -711,7 +770,11 @@ func buildResponseComment(in MrCommentInput, interpretation CommentInterpretatio
 	}
 
 	if len(updates) > 0 {
-		b.WriteString("## Ticket changes\n\n")
+		if in.Implementation {
+			b.WriteString("## Task changes\n\n")
+		} else {
+			b.WriteString("## Ticket changes\n\n")
+		}
 		for _, u := range updates {
 			summary := strings.TrimSpace(u.ChangeSummary)
 			if summary == "" {
@@ -722,7 +785,11 @@ func buildResponseComment(in MrCommentInput, interpretation CommentInterpretatio
 		fmt.Fprintf(&b, "\nCommitted to `%s` (this merge request's branch) as `%s`.\n",
 			res.RefinementBranch, ShortSHA(res.CommitSHA))
 	} else {
-		b.WriteString("No ticket changes were needed.\n")
+		if in.Implementation {
+			b.WriteString("No task changes were needed.\n")
+		} else {
+			b.WriteString("No ticket changes were needed.\n")
+		}
 	}
 	return b.String()
 }
@@ -753,11 +820,19 @@ func buildFailureResponseComment(in MrCommentInput, cause error) string {
 	if in.CommentAuthor != "" {
 		intro = fmt.Sprintf("Thanks for the feedback, **@%s**.", in.CommentAuthor)
 	}
-	fmt.Fprintf(&b, "%s I could not apply the ticket changes for this comment.\n\n", intro)
+	if in.Implementation {
+		fmt.Fprintf(&b, "%s I could not apply the task changes for this hand-off.\n\n", intro)
+	} else {
+		fmt.Fprintf(&b, "%s I could not apply the ticket changes for this comment.\n\n", intro)
+	}
 	if cause != nil {
 		fmt.Fprintf(&b, "**Reason:** %s\n\n", strings.TrimSpace(cause.Error()))
 	}
-	b.WriteString("No ticket changes were committed. Please rephrase the feedback or add more detail, and I will try again.\n")
+	if in.Implementation {
+		b.WriteString("No task changes were committed. Please rephrase the hand-off or add more detail, and I will try again.\n")
+	} else {
+		b.WriteString("No ticket changes were committed. Please rephrase the feedback or add more detail, and I will try again.\n")
+	}
 	return b.String()
 }
 

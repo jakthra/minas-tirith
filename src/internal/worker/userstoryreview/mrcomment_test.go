@@ -51,6 +51,26 @@ const (
 	ticket3Rate   = "## Context\nCoverage for login.\n\n## What needs to happen\nAdd unit tests for POST /login.\n\n## Acceptance Criteria\n- [ ] All tests pass\n- [ ] Tests cover rate limiting"
 )
 
+// The implementation hand-off scenario: a draft implementation MR whose
+// head branch carries the task the implementation agent could not fulfill,
+// and the hand-off comment with the open questions the refiner answers.
+const (
+	implementationBranch   = "implement/task-30-fix-the-refiner-hand-off-8ef0de217a18"
+	implementationMRTitle  = "Implement (draft) TASK-030: Fix the refiner hand-off"
+	implementationTaskPath = "backlog/tasks/task-030 - Fix-the-refiner-hand-off.md"
+	implementationHandOff  = "@refiner: the implementation agent could not fulfill **TASK-030** and opened this draft merge request.\n\n" +
+		"Reason: The task does not say where the refiner records its answer.\n\n" +
+		"Open questions:\n\n- Where should the refiner record the answer?\n\n" +
+		"Please refine the task with these questions answered, so the implementation can be completed on this branch."
+	implementationTaskBody = "## Context\nThe refiner hand-off is a dead end today.\n\n" +
+		"## What needs to happen\nMake the refiner answer the open questions on this branch.\n\n" +
+		"## Acceptance Criteria\n- [ ] The refiner commits an answer"
+	implementationTaskAnswered = "## Context\nThe refiner hand-off is a dead end today.\n\n" +
+		"## What needs to happen\nMake the refiner answer the open questions on this branch.\n\n" +
+		"## Decisions\n- Record the answer in the task file on this branch.\n\n" +
+		"## Acceptance Criteria\n- [ ] The refiner commits an answer"
+)
+
 // ticketFile renders one ticket file the way CommitTicket commits them,
 // so updates validate against realistic content.
 func ticketFile(id int, title, body string) string {
@@ -78,6 +98,34 @@ func newRefinementFake(t *testing.T) *provider.Fake {
 	pf := provider.NewFake(mrRepo)
 	if err := seedRefinement(pf); err != nil {
 		t.Fatalf("seed refinement scenario: %v", err)
+	}
+	return pf
+}
+
+// newImplementationFake returns a fake provider carrying an implementation
+// merge request for TASK-030: the task on both main and its implement/*
+// branch, and the MR with the given title and draft state.
+func newImplementationFake(t *testing.T, title string, draft bool) *provider.Fake {
+	t.Helper()
+	pf := provider.NewFake(mrRepo)
+	task := ticketFile(30, "Fix the refiner hand-off", implementationTaskBody)
+	pf.SeedFiles(mrRepo, "main", map[string]string{implementationTaskPath: task})
+	pf.SeedFiles(mrRepo, implementationBranch, map[string]string{implementationTaskPath: task})
+	if _, err := pf.CreateMergeRequest(context.Background(), mrRepo, title,
+		"implementation description", implementationBranch, "main", draft); err != nil {
+		t.Fatalf("seed implementation MR: %v", err)
+	}
+	return pf
+}
+
+// newImplementationHandOffFake returns the draft implementation scenario
+// with the implementation agent's refiner hand-off comment already on the
+// MR.
+func newImplementationHandOffFake(t *testing.T) *provider.Fake {
+	t.Helper()
+	pf := newImplementationFake(t, implementationMRTitle, true)
+	if _, err := pf.AddMergeRequestComment(context.Background(), mrRepo, mrNumber, implementationHandOff); err != nil {
+		t.Fatalf("seed refiner hand-off: %v", err)
 	}
 	return pf
 }
@@ -241,6 +289,81 @@ func TestIsRefinementTitle(t *testing.T) {
 	for _, tt := range tests {
 		if got := IsRefinementTitle(tt.title); got != tt.want {
 			t.Errorf("IsRefinementTitle(%q) = %v, want %v", tt.title, got, tt.want)
+		}
+	}
+}
+
+func TestMrCommentInputFromEventImplementationHandOff(t *testing.T) {
+	// The implementation agent's refiner hand-off on a draft MR starts
+	// the comment loop.
+	in, ok := MrCommentInputFromEvent(commentEvent(implementationMRTitle, implementationHandOff))
+	if !ok {
+		t.Fatal("MrCommentInputFromEvent declined a draft implementation hand-off")
+	}
+	got := in.(MrCommentInput)
+	if got.MRTitle != implementationMRTitle || got.CommentBody != implementationHandOff {
+		t.Errorf("input = %+v, want the hand-off payload", got)
+	}
+	if got.Implementation {
+		t.Error("trigger set Implementation; the FindRefinement correlation must set it")
+	}
+
+	// A complete implementation MR is not a hand-off and never starts the
+	// loop, even though it carries an implement/* branch.
+	complete := commentEvent("Implement TASK-030: Fix the refiner hand-off", "Looks done.")
+	if _, ok := MrCommentInputFromEvent(complete); ok {
+		t.Error("MrCommentInputFromEvent accepted a complete implementation MR")
+	}
+}
+
+func TestIsImplementationDraftTitle(t *testing.T) {
+	tests := []struct {
+		title string
+		want  bool
+	}{
+		{implementationMRTitle, true},
+		{"  Implement (draft) TASK-030: Fix it  ", true}, // trimmed
+		{"Implement TASK-030: Fix it", false},            // complete implementation
+		{"Implement (draft)", false},                     // prefix needs the space
+		{"implement (draft) TASK-030: Fix it", false},    // case-sensitive
+		{mrTitle, false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		if got := IsImplementationDraftTitle(tt.title); got != tt.want {
+			t.Errorf("IsImplementationDraftTitle(%q) = %v, want %v", tt.title, got, tt.want)
+		}
+	}
+}
+
+func TestIsAgentMergeRequestTitle(t *testing.T) {
+	for _, title := range []string{mrTitle, implementationMRTitle} {
+		if !IsAgentMergeRequestTitle(title) {
+			t.Errorf("IsAgentMergeRequestTitle(%q) = false, want true", title)
+		}
+	}
+	for _, title := range []string{"Implement TASK-030: Fix it", "Add login screen", ""} {
+		if IsAgentMergeRequestTitle(title) {
+			t.Errorf("IsAgentMergeRequestTitle(%q) = true, want false", title)
+		}
+	}
+}
+
+func TestImplementationTaskID(t *testing.T) {
+	tests := []struct {
+		title string
+		want  int
+	}{
+		{implementationMRTitle, 30},
+		{"Implement (draft) TASK-007: x", 7},
+		{"Implement TASK-030: x", 0}, // complete implementation title
+		{"Implement (draft) x: no id", 0},
+		{"Implement (draft) TASK-: x", 0},
+		{"", 0},
+	}
+	for _, tt := range tests {
+		if got := implementationTaskID(tt.title); got != tt.want {
+			t.Errorf("implementationTaskID(%q) = %d, want %d", tt.title, got, tt.want)
 		}
 	}
 }
@@ -425,6 +548,91 @@ func TestFindRefinementNotRefinement(t *testing.T) {
 	}
 	if out.RefinementWorkflowIDPrefix != "" {
 		t.Errorf("RefinementWorkflowIDPrefix = %q, want empty", out.RefinementWorkflowIDPrefix)
+	}
+}
+
+func TestFindRefinementImplementationDraft(t *testing.T) {
+	// A draft implementation MR's hand-off is accepted, and the activity
+	// identifies the task the MR implements from the task id in its title.
+	pf := newImplementationHandOffFake(t)
+	acts := NewActivities(pf, llm.NewFake())
+
+	out, err := acts.FindRefinement(t.Context(), FindRefinementInput{
+		Provider:    "forgejo",
+		Repository:  mrRepo,
+		MRNumber:    mrNumber,
+		CommentID:   500,
+		CommentBody: implementationHandOff,
+	})
+	if err != nil {
+		t.Fatalf("FindRefinement: %v", err)
+	}
+	if out.IsRefinement {
+		t.Error("IsRefinement = true for an implementation draft MR")
+	}
+	if !out.IsImplementationDraft {
+		t.Fatal("IsImplementationDraft = false for the draft hand-off")
+	}
+	if out.RefinementBranch != implementationBranch || out.BaseBranch != "main" {
+		t.Errorf("branches = %q/%q, want %q/main", out.RefinementBranch, out.BaseBranch, implementationBranch)
+	}
+	if fmt.Sprint(out.TaskPaths) != fmt.Sprint([]string{implementationTaskPath}) {
+		t.Errorf("TaskPaths = %v, want [%s]", out.TaskPaths, implementationTaskPath)
+	}
+	if len(out.Comments) != 1 || out.Comments[0].ID != 500 {
+		t.Errorf("Comments = %+v, want the hand-off comment", out.Comments)
+	}
+}
+
+func TestFindRefinementImplementationDraftRequiresTitle(t *testing.T) {
+	// An implement/* branch alone is not enough: a complete implementation
+	// MR and an MR whose title is not the draft pattern are both out of
+	// scope for the refiner. The title, not the provider's draft flag, is
+	// the agent's marker (Forgejo 16 reports draft=false for real drafts).
+	tests := []struct {
+		name  string
+		title string
+		draft bool
+	}{
+		{"complete implementation", "Implement TASK-030: Fix the refiner hand-off", false},
+		{"complete implementation with a draft flag", "Implement TASK-030: Fix the refiner hand-off", true},
+		{"MR without the draft title", "Some user change", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pf := newImplementationFake(t, tt.title, tt.draft)
+			acts := NewActivities(pf, llm.NewFake())
+			out, err := acts.FindRefinement(t.Context(), FindRefinementInput{
+				Provider: "forgejo", Repository: mrRepo, MRNumber: mrNumber,
+				CommentID: 500, CommentBody: implementationHandOff,
+			})
+			if err != nil {
+				t.Fatalf("FindRefinement: %v", err)
+			}
+			if out.IsRefinement || out.IsImplementationDraft {
+				t.Errorf("out = %+v, want the MR ignored", out)
+			}
+		})
+	}
+}
+
+func TestFindRefinementImplementationTaskNotFound(t *testing.T) {
+	// The title names a task the branch does not carry: the hand-off
+	// cannot be refined, so the activity fails loudly instead of silently
+	// ignoring it.
+	pf := provider.NewFake(mrRepo)
+	if _, err := pf.CreateMergeRequest(t.Context(), mrRepo, implementationMRTitle,
+		"description", implementationBranch, "main", true); err != nil {
+		t.Fatalf("seed MR: %v", err)
+	}
+	acts := NewActivities(pf, llm.NewFake())
+
+	_, err := acts.FindRefinement(t.Context(), FindRefinementInput{
+		Provider: "forgejo", Repository: mrRepo, MRNumber: mrNumber,
+		CommentID: 500, CommentBody: implementationHandOff,
+	})
+	if err == nil || !strings.Contains(err.Error(), "no task file for TASK-030") {
+		t.Errorf("error = %v, want missing task failure", err)
 	}
 }
 
@@ -846,6 +1054,44 @@ func TestCollectTickets(t *testing.T) {
 	}
 	if !strings.Contains(tickets[1].Content, "unit tests") {
 		t.Errorf("tickets[1].Content misses the current content:\n%s", tickets[1].Content)
+	}
+}
+
+func TestCollectTicketsExplicitPaths(t *testing.T) {
+	// A draft implementation hand-off collects the task it names, even
+	// though the task exists on the base branch too (a refinement MR
+	// would exclude it).
+	pf := newImplementationHandOffFake(t)
+	acts := NewActivities(pf, llm.NewFake())
+
+	tickets, err := acts.CollectTickets(t.Context(), CollectTicketsInput{
+		Repository:       mrRepo,
+		RefinementBranch: implementationBranch,
+		BaseBranch:       "main",
+		Paths:            []string{implementationTaskPath},
+	})
+	if err != nil {
+		t.Fatalf("CollectTickets: %v", err)
+	}
+	if len(tickets) != 1 || tickets[0].Path != implementationTaskPath {
+		t.Fatalf("tickets = %+v, want the implementation task", tickets)
+	}
+	if tickets[0].Title != "Fix the refiner hand-off" {
+		t.Errorf("Title = %q, want the task title", tickets[0].Title)
+	}
+	if !strings.Contains(tickets[0].Content, "refiner hand-off is a dead end") {
+		t.Errorf("Content misses the task body:\n%s", tickets[0].Content)
+	}
+
+	// A path the branch does not carry fails instead of being skipped.
+	_, err = acts.CollectTickets(t.Context(), CollectTicketsInput{
+		Repository:       mrRepo,
+		RefinementBranch: implementationBranch,
+		BaseBranch:       "main",
+		Paths:            []string{"backlog/tasks/task-999 - Missing.md"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "fetch") {
+		t.Errorf("error = %v, want fetch failure", err)
 	}
 }
 
@@ -1529,6 +1775,136 @@ func TestMrCommentWorkflowNonActionableComment(t *testing.T) {
 	}
 }
 
+func TestMrCommentWorkflowImplementationHandOff(t *testing.T) {
+	// The implementation agent's hand-off on a draft MR runs a refinement
+	// round: the refiner reads the open questions, updates the task file
+	// on the implement/* branch, and responds on the MR.
+	pf := newImplementationHandOffFake(t)
+	update := TicketUpdate{
+		Path:          implementationTaskPath,
+		Content:       ticketFile(30, "Fix the refiner hand-off", implementationTaskAnswered),
+		ChangeSummary: "Recorded the answer in the task.",
+	}
+	lf := llm.NewFake(interpretReply(ClassificationSummary,
+		"I answered the hand-off: the refiner records its answer in the task file.", update))
+	env := newTestEnvWithClients(t, pf, lf)
+
+	in := commentInput(500, implementationHandOff)
+	in.MRTitle = implementationMRTitle
+	env.ExecuteWorkflow(MrCommentWorkflow, in)
+
+	var result MrCommentResult
+	if err := env.GetWorkflowResult(&result); err != nil {
+		t.Fatalf("workflow failed: %v", err)
+	}
+	if !result.Processed || !result.ResponsePosted {
+		t.Errorf("result = %+v, want processed with a response", result)
+	}
+	if result.Classification != ClassificationSummary {
+		t.Errorf("Classification = %q, want summary", result.Classification)
+	}
+	if result.Status != "summary feedback applied to 1 task(s)" {
+		t.Errorf("Status = %q, want the implementation task status", result.Status)
+	}
+	if fmt.Sprint(result.UpdatedFiles) != fmt.Sprint([]string{implementationTaskPath}) {
+		t.Errorf("UpdatedFiles = %v, want the task", result.UpdatedFiles)
+	}
+	if result.CommitSHA == "" {
+		t.Error("CommitSHA is empty")
+	}
+	if result.RefinementBranch != implementationBranch {
+		t.Errorf("RefinementBranch = %q, want %q", result.RefinementBranch, implementationBranch)
+	}
+
+	// The answer landed on the draft MR's implement/* branch; the base
+	// branch keeps the task unchanged.
+	file, err := pf.GetFile(t.Context(), mrRepo, implementationTaskPath, implementationBranch)
+	if err != nil {
+		t.Fatalf("task not on the implementation branch: %v", err)
+	}
+	if !strings.Contains(string(file.Content), "Record the answer") {
+		t.Errorf("task on the branch misses the answered question:\n%s", file.Content)
+	}
+	base, err := pf.GetFile(t.Context(), mrRepo, implementationTaskPath, "main")
+	if err != nil {
+		t.Fatalf("GetFile(base): %v", err)
+	}
+	if string(base.Content) != ticketFile(30, "Fix the refiner hand-off", implementationTaskBody) {
+		t.Errorf("base task was modified:\n%s", base.Content)
+	}
+
+	// The interpretation read the hand-off and the task file, through the
+	// implementation hand-off prompt.
+	calls := lf.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("llm calls = %d, want 1", len(calls))
+	}
+	if !strings.Contains(calls[0].System, "draft merge request") {
+		t.Errorf("system prompt is not the implementation hand-off prompt:\n%s", calls[0].System)
+	}
+	prompt := calls[0].Messages[0].Content
+	for _, want := range []string{implementationHandOff, implementationTaskPath, implementationTaskBody} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt misses %q:\n%s", want, prompt)
+		}
+	}
+	if strings.Contains(prompt, "current tickets") {
+		t.Errorf("implementation prompt uses refinement wording:\n%s", prompt)
+	}
+
+	// The response states what was refined and why, and names the task and
+	// the commit on the MR's branch.
+	comments, err := pf.ListMergeRequestComments(t.Context(), mrRepo, mrNumber)
+	if err != nil {
+		t.Fatalf("ListMergeRequestComments: %v", err)
+	}
+	if len(comments) != 2 {
+		t.Fatalf("comments = %d, want the hand-off and one response", len(comments))
+	}
+	body := comments[1].Body
+	for _, want := range []string{
+		responseMarkerFor(500),
+		"implementation hand-off",
+		"## Task changes",
+		"`" + implementationTaskPath + "`: Recorded the answer in the task.",
+		"Committed to `" + implementationBranch + "` (this merge request's branch) as `" + ShortSHA(result.CommitSHA) + "`",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("response comment misses %q:\n%s", want, body)
+		}
+	}
+}
+
+func TestMrCommentWorkflowCompleteImplementationIgnored(t *testing.T) {
+	// A complete implementation is a regular MR with no hand-off: a
+	// comment on it never starts a refinement round.
+	pf := newImplementationFake(t, "Implement TASK-030: Fix the refiner hand-off", false)
+	lf := llm.NewFake() // any scripted reply would fail the test if used
+	env := newTestEnvWithClients(t, pf, lf)
+
+	in := commentInput(500, "Looks done to me.")
+	in.MRTitle = "Implement TASK-030: Fix the refiner hand-off"
+	env.ExecuteWorkflow(MrCommentWorkflow, in)
+
+	var result MrCommentResult
+	if err := env.GetWorkflowResult(&result); err != nil {
+		t.Fatalf("workflow failed: %v", err)
+	}
+	if result.Processed || result.AlreadyProcessed {
+		t.Errorf("result = %+v, want the complete implementation ignored", result)
+	}
+	if len(lf.Calls()) != 0 {
+		t.Errorf("llm calls = %d, want none", len(lf.Calls()))
+	}
+	comments, err := pf.ListMergeRequestComments(t.Context(), mrRepo, mrNumber)
+	if err != nil {
+		t.Fatalf("ListMergeRequestComments: %v", err)
+	}
+	if len(comments) != 0 {
+		t.Errorf("comments = %+v, want none", comments)
+	}
+}
+
 func TestMrCommentWorkflowCommentAlreadyAnswered(t *testing.T) {
 	// A comment an earlier run already answered is skipped, not
 	// applied twice.
@@ -1586,8 +1962,8 @@ func TestMrCommentWorkflowNotAgentMergeRequest(t *testing.T) {
 	if result.Processed {
 		t.Error("result.Processed = true for a user MR")
 	}
-	if result.Status != "merge request is not a refinement created by the agent" {
-		t.Errorf("Status = %q, want the not-a-refinement status", result.Status)
+	if result.Status != "merge request is not an agent merge request the refiner may act on" {
+		t.Errorf("Status = %q, want the not-an-agent-MR status", result.Status)
 	}
 	if len(lf.Calls()) != 0 {
 		t.Errorf("llm calls = %d, want none", len(lf.Calls()))
@@ -1649,8 +2025,8 @@ func TestMrCommentWorkflowCollectTicketsFailure(t *testing.T) {
 	env.ExecuteWorkflow(MrCommentWorkflow, commentInput(100, "Please require MFA."))
 
 	err := env.GetWorkflowError()
-	if err == nil || !strings.Contains(err.Error(), "collect tickets") {
-		t.Errorf("error = %v, want collect tickets failure", err)
+	if err == nil || !strings.Contains(err.Error(), "collect files to refine") {
+		t.Errorf("error = %v, want collect files failure", err)
 	}
 }
 

@@ -403,7 +403,10 @@ workflows; the worker executes them.
   event processes every review comment no earlier run answered — oldest
   first, one response each — and any later comment or review event on
   the same merge request rescans for review comments that arrived
-  without a webhook of their own (TASK-18).
+  without a webhook of their own (TASK-18). The same loop answers the
+  implementation agent's refiner hand-off on an `implement/*` draft MR
+  (TASK-30): it refines the task the MR implements and commits the answer
+  to the MR's branch, as described under the implementation agent below.
 - **`taskImplementationWorkflow`** (`internal/worker/taskimplementation`):
   the TASK-3 autonomous implementation agent. Commit events that add or
   modify a backlog task start it with the commit's payload and the task
@@ -473,10 +476,18 @@ workflows; the worker executes them.
     the open questions.
   - **Draft/refiner fallback**: on a draft MR the agent also posts a
     comment tagging the refiner agent (`@refiner`,
-    `RefinerAgentHandle`) with the open questions, so the refinement
-    agent's merge request comment loop (TASK-11) picks it up and runs a
-    refinement round on the MR's branch instead of leaving the task as
-    a dead end. A complete implementation never involves the refiner.
+    `RefinerAgentHandle`) with the reason and the open questions. The
+    refinement agent's merge request comment loop takes the hand-off as
+    its trigger when the MR is a draft whose head branch is
+    `implement/*` and whose title is `Implement (draft) ...`: it
+    identifies the task the MR implements from the title, reads the
+    hand-off and that task file, answers the open questions in the task,
+    commits the updated task to the MR's `implement/*` branch, and posts
+    a response that states what it refined and why. The answer therefore
+    lives where the implementation continues, instead of leaving the
+    task as a dead end. Complete implementation MRs (`Implement ...`,
+    non-draft) never involve the refiner, and user-created MRs stay
+    outside the loop.
   - **Result**: `Result.MergeRequestURL` carries the first opened MR,
     and every `TaskImplementation.MergeRequest` reports its own MR
     (number, title, URL, draft state, refiner comment); the workflow
@@ -622,7 +633,8 @@ internal/worker         Temporal execution layer: template registry, starter
                         worker), event bridge (events → workflow starts)
   └─ userstoryreview    first agent template: userStoryReviewWorkflow
                         (TASK-2 refinement agent) + commit trigger + MR
-                        comment loop (TASK-11, inline review comments TASK-17)
+                        comment loop (TASK-11, inline review comments TASK-17,
+                        implementation draft hand-offs TASK-30)
   └─ backlog             shared routing: classifies a commit's backlog
                         files as task or user story (frontmatter), one
                         decision both agents route through

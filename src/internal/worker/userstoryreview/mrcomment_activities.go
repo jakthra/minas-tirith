@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 
 	"minas-tirith/internal/llm"
 	"minas-tirith/internal/provider"
+	"minas-tirith/internal/worker/backlog"
 )
 
 // --- FindRefinement: correlate a comment to the refinement run (AC9) ---
@@ -62,9 +64,22 @@ type ResolvedComment struct {
 type FindRefinementOutput struct {
 	// IsRefinement reports whether the merge request is one of the
 	// agent's refinement merge requests: its head branch is a refine/*
-	// branch the agent created (see RefinementBranchName). Anything else
-	// is out of scope for the comment loop, whatever its title.
+	// branch the agent created (see RefinementBranchName). The other MR
+	// kind the comment loop accepts is the implementation agent's draft
+	// hand-off (see IsImplementationDraft).
 	IsRefinement bool `json:"is_refinement"`
+	// IsImplementationDraft reports whether the merge request is the
+	// implementation agent's draft hand-off: its head branch is an
+	// implement/* branch and its title matches the draft implementation
+	// pattern. The title is the marker, not the provider's draft flag:
+	// Forgejo 16 reports draft=false for an MR the agent created as a
+	// draft. Only then may the refiner act on it.
+	IsImplementationDraft bool `json:"is_implementation_draft,omitempty"`
+	// TaskPaths are the files this run refines for an implementation
+	// draft: the backlog task the MR implements, found from the task id
+	// in the MR title. Empty for a refinement MR, whose tickets are
+	// collected from the branch instead.
+	TaskPaths []string `json:"task_paths,omitempty"`
 	// AlreadyProcessed reports whether there is nothing new to process:
 	// every comment this event resolves (the event's own and the
 	// pending review comments) was already answered by an earlier run —
@@ -122,15 +137,45 @@ func (a *Activities) FindRefinement(ctx context.Context, in FindRefinementInput)
 		RefinementBranch: mr.Head,
 		BaseBranch:       mr.Base,
 	}
-	if !strings.HasPrefix(mr.Head, RefinementBranchPrefix) {
-		// Not one of the agent's refinement MRs. Not a failure: the
-		// trigger's title filter is a heuristic, and a user MR titled
-		// "Refine ..." must be ignored, not retried.
+	switch {
+	case strings.HasPrefix(mr.Head, RefinementBranchPrefix):
+		out.IsRefinement = true
+		out.OriginCommitShortSHA = refinementShortSHA(mr.Head)
+		out.RefinementWorkflowIDPrefix = refinementWorkflowIDPrefix(in.Provider, in.Repository, out.OriginCommitShortSHA)
+	case strings.HasPrefix(mr.Head, backlog.ImplementationBranchPrefix):
+		// The implementation agent's draft hand-off. The branch prefix
+		// alone is not enough: only an MR whose title is the draft
+		// implementation pattern is a hand-off, so a complete
+		// implementation or a user MR is never reached. The provider's
+		// draft flag is not checked: Forgejo 16 reports draft=false for
+		// the draft MRs the agent creates, while the title is the agent's
+		// own marker.
+		if !IsImplementationDraftTitle(mr.Title) {
+			return out, nil
+		}
+		taskID := implementationTaskID(mr.Title)
+		if taskID <= 0 {
+			return FindRefinementOutput{}, fmt.Errorf(
+				"identify implementation task of mr %d in %s: title %q carries no task id",
+				in.MRNumber, in.Repository, mr.Title)
+		}
+		paths, err := a.findTaskPaths(ctx, in.Repository, mr.Head, taskID)
+		if err != nil {
+			return FindRefinementOutput{}, err
+		}
+		if len(paths) == 0 {
+			return FindRefinementOutput{}, fmt.Errorf(
+				"identify implementation task of mr %d in %s: no task file for TASK-%03d on %s",
+				in.MRNumber, in.Repository, taskID, mr.Head)
+		}
+		out.IsImplementationDraft = true
+		out.TaskPaths = paths
+	default:
+		// Not one of the agents' MRs. Not a failure: the trigger's title
+		// filter is a heuristic, and a user MR must be ignored, not
+		// retried.
 		return out, nil
 	}
-	out.IsRefinement = true
-	out.OriginCommitShortSHA = refinementShortSHA(mr.Head)
-	out.RefinementWorkflowIDPrefix = refinementWorkflowIDPrefix(in.Provider, in.Repository, out.OriginCommitShortSHA)
 
 	// The MR's conversation comments (for the already-processed guard) and
 	// its inline review comments (to resolve what a comment event actually
@@ -238,6 +283,42 @@ func (a *Activities) FindRefinement(ctx context.Context, in FindRefinementInput)
 	return out, nil
 }
 
+// implementationTaskID parses the backlog task id from a draft
+// implementation MR title ("Implement (draft) TASK-030: ..."), returning
+// 0 when the title carries no usable id.
+func implementationTaskID(title string) int {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(title), ImplementationDraftTitlePrefix)
+	if !ok {
+		return 0
+	}
+	id, _, _ := strings.Cut(rest, ":")
+	id = strings.ToUpper(strings.TrimSpace(id))
+	id = strings.TrimPrefix(id, "TASK-")
+	n, err := strconv.Atoi(id)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// findTaskPaths returns the backlog task files on branch whose task id is
+// id. An implementation MR carries one task; if a repository somehow has
+// duplicate task ids, every matching file is returned and the run may
+// refine each of them.
+func (a *Activities) findTaskPaths(ctx context.Context, repository, branch string, id int) ([]string, error) {
+	files, err := a.provider.ListFiles(ctx, repository, storyDir, branch)
+	if err != nil && !errors.Is(err, provider.ErrNotFound) {
+		return nil, fmt.Errorf("list %s on %s in %s: %w", storyDir, branch, repository, err)
+	}
+	var paths []string
+	for _, f := range files {
+		if fileID, ok := taskFileID(f.Path); ok && fileID == id {
+			paths = append(paths, f.Path)
+		}
+	}
+	return paths, nil
+}
+
 // resolvedFromReviewComment maps one inline review comment from the
 // provider API onto the comment a run processes: its real id, body,
 // author, and inline position.
@@ -262,6 +343,10 @@ type CollectTicketsInput struct {
 	RefinementBranch string `json:"refinement_branch"`
 	// BaseBranch is the merge request's target branch.
 	BaseBranch string `json:"base_branch"`
+	// Paths, when set, are the exact files this run refines: the task
+	// file of a draft implementation MR. Empty means the refinement MR's
+	// tickets: the story files the branch added over the base branch.
+	Paths []string `json:"paths,omitempty"`
 }
 
 // RefinementTicket is one implementation ticket of a refinement merge
@@ -290,8 +375,20 @@ func (a *Activities) CollectTickets(ctx context.Context, in CollectTicketsInput)
 	}
 	if activity.IsActivity(ctx) {
 		logger := activity.GetLogger(ctx)
-		logger.Info("collecting refinement tickets",
-			"repository", in.Repository, "branch", in.RefinementBranch, "base", in.BaseBranch)
+		logger.Info("collecting refinement files",
+			"repository", in.Repository, "branch", in.RefinementBranch, "base", in.BaseBranch,
+			"paths", len(in.Paths))
+	}
+
+	// A draft implementation MR refines the task it implements, not the
+	// ticket files a refinement branch added: collect exactly the paths
+	// the correlation identified.
+	if len(in.Paths) > 0 {
+		tickets, err := a.collectPaths(ctx, in.Repository, in.RefinementBranch, in.Paths)
+		if err != nil {
+			return nil, err
+		}
+		return tickets, nil
 	}
 
 	branchFiles, err := a.provider.ListFiles(ctx, in.Repository, storyDir, in.RefinementBranch)
@@ -332,6 +429,26 @@ func (a *Activities) CollectTickets(ctx context.Context, in CollectTicketsInput)
 	return tickets, nil
 }
 
+// collectPaths fetches the named files from branch and returns them as
+// the files a run refines. It is the implementation hand-off's target
+// collection: the task the draft MR implements.
+func (a *Activities) collectPaths(ctx context.Context, repository, branch string, paths []string) ([]RefinementTicket, error) {
+	tickets := make([]RefinementTicket, 0, len(paths))
+	for _, path := range paths {
+		file, err := a.provider.GetFile(ctx, repository, path, branch)
+		if err != nil {
+			return nil, fmt.Errorf("fetch %s on %s in %s: %w", path, branch, repository, err)
+		}
+		content := string(file.Content)
+		tickets = append(tickets, RefinementTicket{
+			Path:    path,
+			Title:   parseStoryMeta(content).Title,
+			Content: content,
+		})
+	}
+	return tickets, nil
+}
+
 // --- InterpretComment: read the comment with the LLM (AC3, AC5, AC8) ---
 
 // InterpretCommentInput is the input to the InterpretComment activity.
@@ -352,6 +469,10 @@ type InterpretCommentInput struct {
 	// deterministic ticket-content validation failure. The activity feeds
 	// it back to the model so the retry can correct the output.
 	ValidationError string `json:"validation_error,omitempty"`
+	// Implementation marks a draft implementation MR's hand-off: the
+	// comment is the implementation agent's open questions and the files
+	// to update are the task the MR implements.
+	Implementation bool `json:"implementation,omitempty"`
 }
 
 // CommentFeedback is the user comment the agent interprets.
@@ -409,6 +530,26 @@ Respond with a single JSON object:
 
 Use an empty updates array when no ticket needs changes. The response must acknowledge the comment and state what was changed and why; write it to the user. When the classification is none, answer or acknowledge the comment in the response without changing any ticket.`
 
+// implementationHandoffSystem is the system prompt for interpreting the
+// implementation agent's refiner hand-off on a draft merge request: the
+// open questions are answered in the task file the MR implements, so the
+// implementation can be completed on the MR's branch.
+const implementationHandoffSystem = `You are the refinement agent answering the implementation agent's hand-off on a draft merge request.
+
+The implementation agent could not fulfill a backlog task. It opened a draft merge request carrying the work done so far and posted a hand-off comment with the reason and the open questions you must answer. You receive that hand-off comment and the backlog task file the merge request implements.
+
+Read the hand-off and decide what the task needs:
+- "inline": the hand-off asks about specific parts of the task: an acceptance criterion, a section, or a concrete decision.
+- "summary": the hand-off needs a decision that affects the task as a whole.
+- "none": the hand-off is not a question about the task (a status note or a greeting you should just answer in words).
+
+When the task needs changes, return the full updated content of the task file. The content must be the task file itself: it must start with the YAML frontmatter line "---". Do not repeat the "### <path>" listing heading or the task path in the content. Preserve the YAML frontmatter block exactly except the updated_date line, keep the markdown sections (## Context, ## What needs to happen, ## Acceptance Criteria) and the backlog.md task format, and answer the open questions in the task body so the implementation can be completed. Do not create, rename, or delete files: update the existing task only.
+
+Respond with a single JSON object:
+{"classification": "inline" | "summary" | "none", "updates": [{"path": "...", "content": "...", "change_summary": "one sentence"}], "response": "acknowledging prose for the user, in markdown"}
+
+Use an empty updates array when no task needs changes. The response must state what you refined and why. When the classification is none, answer or acknowledge the hand-off in the response without changing the task.`
+
 // InterpretComment reads one merge request comment with the LLM and
 // produces the ticket updates and response prose it asks for. It runs
 // as a Temporal activity so the LLM API call stays out of the workflow
@@ -424,11 +565,15 @@ func (a *Activities) InterpretComment(ctx context.Context, in InterpretCommentIn
 			"position_file", in.Comment.PositionFile, "tickets", len(in.Tickets))
 	}
 
+	system := commentInterpretationSystem
+	if in.Implementation {
+		system = implementationHandoffSystem
+	}
 	messages := []llm.Message{
 		{Role: llm.RoleUser, Content: commentInterpretationPrompt(in)},
 	}
 	var out CommentInterpretation
-	if _, err := a.llm.ChatJSON(ctx, commentInterpretationSystem, messages, &out); err != nil {
+	if _, err := a.llm.ChatJSON(ctx, system, messages, &out); err != nil {
 		return CommentInterpretation{}, fmt.Errorf("interpret comment %d: %w", in.Comment.ID, err)
 	}
 	for i := range out.Updates {
@@ -464,7 +609,11 @@ func commentInterpretationPrompt(in InterpretCommentInput) string {
 		}
 		b.WriteString(".)\n")
 	}
-	fmt.Fprintf(&b, "\nThe merge request's current tickets (%d):\n\n", len(in.Tickets))
+	if in.Implementation {
+		fmt.Fprintf(&b, "\nThe merge request's task file (%d):\n\n", len(in.Tickets))
+	} else {
+		fmt.Fprintf(&b, "\nThe merge request's current tickets (%d):\n\n", len(in.Tickets))
+	}
 	for _, t := range in.Tickets {
 		fmt.Fprintf(&b, "### %s\n\n%s\n\n", t.Path, t.Content)
 	}
@@ -491,8 +640,11 @@ type ApplyTicketUpdatesInput struct {
 	// CommentID identifies the comment the updates answer (for the
 	// commit message).
 	CommentID int64 `json:"comment_id"`
-	// Updates are the validated ticket rewrites to commit.
+	// Updates are the validated file rewrites to commit.
 	Updates []TicketUpdate `json:"updates"`
+	// Implementation marks updates to a draft implementation MR's task
+	// file, which changes the commit message.
+	Implementation bool `json:"implementation,omitempty"`
 }
 
 // ApplyTicketUpdatesResult is the result of the ApplyTicketUpdates
@@ -546,6 +698,9 @@ func (a *Activities) ApplyTicketUpdates(ctx context.Context, in ApplyTicketUpdat
 	}
 
 	message := fmt.Sprintf("Process feedback on refinement MR !%d (comment %d)", in.MRNumber, in.CommentID)
+	if in.Implementation {
+		message = fmt.Sprintf("Answer refiner hand-off on implementation MR !%d (comment %d)", in.MRNumber, in.CommentID)
+	}
 	commit, err := a.provider.Commit(ctx, in.Repository, in.Branch, message, changes)
 	if err != nil {
 		return ApplyTicketUpdatesResult{}, fmt.Errorf("commit ticket updates to %s in %s: %w",
