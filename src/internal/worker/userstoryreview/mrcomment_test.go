@@ -1917,6 +1917,79 @@ func TestMrCommentWorkflowImplementationHandOff(t *testing.T) {
 	}
 }
 
+func TestMrCommentWorkflowImplementationHandOffAdoptsMissingState(t *testing.T) {
+	// AC1: a draft MR created before the store has no lifecycle row. The
+	// refiner's answer adopts the awaiting_refiner state the MR proves
+	// (task from its title, base branch, number and URL, task commit from
+	// the implement branch, work commit and hand-off) and then records the
+	// answer, instead of failing the run on a missing row.
+	pf := newImplementationHandOffFake(t)
+	update := TicketUpdate{
+		Path:          implementationTaskPath,
+		Content:       ticketFile(30, "Fix the refiner hand-off", implementationTaskAnswered),
+		ChangeSummary: "Recorded the answer in the task.",
+	}
+	lf := llm.NewFake(interpretReply(ClassificationSummary,
+		"I answered the hand-off: the refiner records its answer in the task file.", update))
+	lc := newFakeLifecycle()
+	env := newTestEnvWithLifecycle(t, pf, lf, lc)
+
+	in := commentInput(500, implementationHandOff)
+	in.MRTitle = implementationMRTitle
+	env.ExecuteWorkflow(MrCommentWorkflow, in)
+
+	var result MrCommentResult
+	if err := env.GetWorkflowResult(&result); err != nil {
+		t.Fatalf("workflow failed: %v", err)
+	}
+	if !result.Processed || !result.ResponsePosted {
+		t.Errorf("result = %+v, want processed with a response", result)
+	}
+
+	key := lifecycle.Key{Provider: "forgejo", Repository: mrRepo, ImplementBranch: implementationBranch}
+	state, err := lc.Read(t.Context(), key)
+	if err != nil {
+		t.Fatalf("read adopted lifecycle state: %v", err)
+	}
+	if state.Status != lifecycle.StatusRefinerAnswerRecorded {
+		t.Errorf("status = %s, want %s", state.Status, lifecycle.StatusRefinerAnswerRecorded)
+	}
+	if state.TaskID != "TASK-030" {
+		t.Errorf("task id = %q, want TASK-030 from the MR title", state.TaskID)
+	}
+	if state.TaskPath != implementationTaskPath || state.BaseBranch != "main" {
+		t.Errorf("task/base = %q/%q, want %q/main", state.TaskPath, state.BaseBranch, implementationTaskPath)
+	}
+	if state.TaskCommit != "8ef0de217a18" {
+		t.Errorf("task commit = %q, want the implement branch's short SHA", state.TaskCommit)
+	}
+	if state.MRNumber != mrNumber || state.MRURL != "http://fake/"+mrRepo+"/pulls/1" {
+		t.Errorf("merge request = %d/%q, want %d with the provider URL", state.MRNumber, state.MRURL, mrNumber)
+	}
+	if state.HandOffCommentID != 500 || state.HandOffRound != 1 {
+		t.Errorf("hand-off = %d/round %d, want 500/round 1", state.HandOffCommentID, state.HandOffRound)
+	}
+	if len(state.WorkCommits) != 1 || state.WorkCommits[0] != result.CommitSHA {
+		t.Errorf("work commits = %v, want [%s]", state.WorkCommits, result.CommitSHA)
+	}
+	if state.RefinerAnswerCommit != result.CommitSHA || state.RefinerAnswerCommentID != 500 {
+		t.Errorf("answer = %q/%d, want %q/500",
+			state.RefinerAnswerCommit, state.RefinerAnswerCommentID, result.CommitSHA)
+	}
+
+	adoptions := lc.adoptionsSnapshot()
+	if len(adoptions) != 1 {
+		t.Fatalf("adoptions = %d, want 1", len(adoptions))
+	}
+	ad := adoptions[0]
+	if ad.Facts.Key != key || ad.Facts.MRURL != state.MRURL || ad.Facts.HandOffCommentID != 500 {
+		t.Errorf("adoption facts = %+v, want the draft MR facts", ad.Facts)
+	}
+	if ad.Transition.To != lifecycle.StatusRefinerAnswerRecorded {
+		t.Errorf("adoption transition = %s, want %s", ad.Transition.To, lifecycle.StatusRefinerAnswerRecorded)
+	}
+}
+
 func TestMrCommentWorkflowRefinerAnswerIllegalTransition(t *testing.T) {
 	// AC3: a state that cannot move to refiner_answer_recorded fails the
 	// run with the graph's clear error instead of writing a coerced state

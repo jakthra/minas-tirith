@@ -18,6 +18,7 @@ type fakeLifecycle struct {
 	mu          sync.Mutex
 	states      map[lifecycle.Key]lifecycle.State
 	starts      []lifecycle.StartInput
+	adoptions   []lifecycle.Adoption
 	transitions []lifecycleTransition
 }
 
@@ -63,6 +64,30 @@ func (f *fakeLifecycle) RecordTransition(_ context.Context, key lifecycle.Key, t
 	return next, nil
 }
 
+func (f *fakeLifecycle) AdoptAndRecord(_ context.Context, a lifecycle.Adoption) (lifecycle.State, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	current, ok := f.states[a.Facts.Key]
+	if !ok {
+		adopted, err := a.Facts.State()
+		if err != nil {
+			return lifecycle.State{}, err
+		}
+		f.states[a.Facts.Key] = adopted
+		current = adopted
+		f.adoptions = append(f.adoptions, a)
+	}
+	next, changed, err := current.Apply(a.Transition)
+	if err != nil {
+		return lifecycle.State{}, err
+	}
+	if changed {
+		f.states[a.Facts.Key] = next
+	}
+	f.transitions = append(f.transitions, lifecycleTransition{Key: a.Facts.Key, Transition: a.Transition})
+	return next, nil
+}
+
 func (f *fakeLifecycle) Read(_ context.Context, key lifecycle.Key) (lifecycle.State, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -77,6 +102,12 @@ func (f *fakeLifecycle) startsSnapshot() []lifecycle.StartInput {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]lifecycle.StartInput(nil), f.starts...)
+}
+
+func (f *fakeLifecycle) adoptionsSnapshot() []lifecycle.Adoption {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]lifecycle.Adoption(nil), f.adoptions...)
 }
 
 func (f *fakeLifecycle) transitionsSnapshot() []lifecycleTransition {

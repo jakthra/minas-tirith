@@ -59,6 +59,7 @@ func (t template) Activities() []worker.Activity {
 		{Name: PostResponseCommentName, Fn: t.activities.PostResponseComment},
 		{Name: lifecycle.StartName, Fn: t.lifecycle.Start},
 		{Name: lifecycle.RecordTransitionName, Fn: t.lifecycle.RecordTransition},
+		{Name: lifecycle.AdoptName, Fn: t.lifecycle.AdoptAndRecord},
 		{Name: lifecycle.ReadName, Fn: t.lifecycle.Read},
 	}
 }

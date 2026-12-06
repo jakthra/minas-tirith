@@ -47,6 +47,8 @@ func newTestEnv(t *testing.T) *testsuite.TestWorkflowEnvironment {
 		Return(lifecycle.State{}, nil)
 	env.OnActivity(lifecycle.RecordTransitionName, mock.Anything, mock.Anything, mock.Anything).
 		Return(lifecycle.State{}, nil)
+	env.OnActivity(lifecycle.AdoptName, mock.Anything, mock.Anything).
+		Return(lifecycle.State{}, nil)
 	return env
 }
 
@@ -78,6 +80,7 @@ func newIntegrationEnvWithLifecycle(t *testing.T, p provider.Client, l llm.Clien
 	}
 	env.RegisterActivityWithOptions(lc.Start, activity.RegisterOptions{Name: lifecycle.StartName})
 	env.RegisterActivityWithOptions(lc.RecordTransition, activity.RegisterOptions{Name: lifecycle.RecordTransitionName})
+	env.RegisterActivityWithOptions(lc.AdoptAndRecord, activity.RegisterOptions{Name: lifecycle.AdoptName})
 	env.RegisterActivityWithOptions(lc.Read, activity.RegisterOptions{Name: lifecycle.ReadName})
 	return env
 }
@@ -86,7 +89,7 @@ func newIntegrationEnvWithLifecycle(t *testing.T, p provider.Client, l llm.Clien
 // activity set the fake replaces.
 func isLifecycleActivity(name string) bool {
 	switch name {
-	case lifecycle.StartName, lifecycle.RecordTransitionName, lifecycle.ReadName:
+	case lifecycle.StartName, lifecycle.RecordTransitionName, lifecycle.AdoptName, lifecycle.ReadName:
 		return true
 	}
 	return false
@@ -286,6 +289,7 @@ func TestTemplateRegistration(t *testing.T) {
 		SubmitMergeRequestName,
 		lifecycle.StartName,
 		lifecycle.RecordTransitionName,
+		lifecycle.AdoptName,
 		lifecycle.ReadName,
 	}
 	if len(acts) != len(wantNames) {

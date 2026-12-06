@@ -52,6 +52,7 @@ func (t template) Activities() []worker.Activity {
 		{Name: SubmitMergeRequestName, Fn: t.activities.SubmitMergeRequest},
 		{Name: lifecycle.StartName, Fn: t.lifecycle.Start},
 		{Name: lifecycle.RecordTransitionName, Fn: t.lifecycle.RecordTransition},
+		{Name: lifecycle.AdoptName, Fn: t.lifecycle.AdoptAndRecord},
 		{Name: lifecycle.ReadName, Fn: t.lifecycle.Read},
 	}
 }

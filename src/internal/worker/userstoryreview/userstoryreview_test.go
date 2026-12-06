@@ -1294,8 +1294,8 @@ func TestTemplate(t *testing.T) {
 		}
 	}
 	activities := tmpl.Activities()
-	if len(activities) != 16 {
-		t.Fatalf("activities = %d, want 16 (the shared backlog classification, the routing check, then analyzeCommit, fetchStory, generateTickets, createRefinementBranch, commitTickets, openMergeRequest, findRefinement, collectTickets, interpretComment, applyTicketUpdates, postResponseComment, and the three shared lifecycle activities)", len(activities))
+	if len(activities) != 17 {
+		t.Fatalf("activities = %d, want 17 (the shared backlog classification, the routing check, then analyzeCommit, fetchStory, generateTickets, createRefinementBranch, commitTickets, openMergeRequest, findRefinement, collectTickets, interpretComment, applyTicketUpdates, postResponseComment, and the four shared lifecycle activities)", len(activities))
 	}
 	wantNames := []string{
 		backlog.ClassifyCommitActivity,
@@ -1313,6 +1313,7 @@ func TestTemplate(t *testing.T) {
 		PostResponseCommentName,
 		lifecycle.StartName,
 		lifecycle.RecordTransitionName,
+		lifecycle.AdoptName,
 		lifecycle.ReadName,
 	}
 	for i, want := range wantNames {

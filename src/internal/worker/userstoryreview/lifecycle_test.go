@@ -22,6 +22,7 @@ import (
 type fakeLifecycle struct {
 	mu          sync.Mutex
 	states      map[lifecycle.Key]lifecycle.State
+	adoptions   []lifecycle.Adoption
 	transitions []lifecycleTransition
 }
 
@@ -66,6 +67,30 @@ func (f *fakeLifecycle) RecordTransition(_ context.Context, key lifecycle.Key, t
 	return next, nil
 }
 
+func (f *fakeLifecycle) AdoptAndRecord(_ context.Context, a lifecycle.Adoption) (lifecycle.State, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	current, ok := f.states[a.Facts.Key]
+	if !ok {
+		adopted, err := a.Facts.State()
+		if err != nil {
+			return lifecycle.State{}, err
+		}
+		f.states[a.Facts.Key] = adopted
+		current = adopted
+		f.adoptions = append(f.adoptions, a)
+	}
+	next, changed, err := current.Apply(a.Transition)
+	if err != nil {
+		return lifecycle.State{}, err
+	}
+	if changed {
+		f.states[a.Facts.Key] = next
+	}
+	f.transitions = append(f.transitions, lifecycleTransition{Key: a.Facts.Key, Transition: a.Transition})
+	return next, nil
+}
+
 func (f *fakeLifecycle) Read(_ context.Context, key lifecycle.Key) (lifecycle.State, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -80,6 +105,12 @@ func (f *fakeLifecycle) seed(state lifecycle.State) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.states[state.Key()] = state
+}
+
+func (f *fakeLifecycle) adoptionsSnapshot() []lifecycle.Adoption {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]lifecycle.Adoption(nil), f.adoptions...)
 }
 
 func (f *fakeLifecycle) transitionsSnapshot() []lifecycleTransition {
@@ -107,6 +138,7 @@ func newTestEnvWithLifecycle(t *testing.T, p provider.Client, l llm.Client, lc *
 	}
 	env.RegisterActivityWithOptions(lc.Start, activity.RegisterOptions{Name: lifecycle.StartName})
 	env.RegisterActivityWithOptions(lc.RecordTransition, activity.RegisterOptions{Name: lifecycle.RecordTransitionName})
+	env.RegisterActivityWithOptions(lc.AdoptAndRecord, activity.RegisterOptions{Name: lifecycle.AdoptName})
 	env.RegisterActivityWithOptions(lc.Read, activity.RegisterOptions{Name: lifecycle.ReadName})
 	return env
 }
@@ -143,7 +175,7 @@ func seedImplementation(t *testing.T, lc *fakeLifecycle, branch string, tr lifec
 // activity set the fake replaces.
 func isLifecycleActivity(name string) bool {
 	switch name {
-	case lifecycle.StartName, lifecycle.RecordTransitionName, lifecycle.ReadName:
+	case lifecycle.StartName, lifecycle.RecordTransitionName, lifecycle.AdoptName, lifecycle.ReadName:
 		return true
 	}
 	return false

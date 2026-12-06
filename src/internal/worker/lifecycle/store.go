@@ -79,15 +79,7 @@ func (s *Store) Create(ctx context.Context, in StartInput) (State, error) {
 		return State{}, fmt.Errorf("lifecycle: create %s: %w", in.Key, err)
 	}
 
-	if _, err := tx.Exec(ctx, insertStateSQL,
-		want.Provider, want.Repository, want.ImplementBranch,
-		want.Version, want.TaskID, want.TaskPath, want.BaseBranch, want.TaskCommit,
-		nullableInt64(want.MRNumber), nullableString(want.MRURL),
-		commitsArg(want.WorkCommits),
-		nullableInt64(want.HandOffCommentID), want.HandOffRound,
-		nullableString(want.RefinerAnswerCommit), nullableInt64(want.RefinerAnswerCommentID),
-		string(want.Status), want.UpdatedAt, nullableString(want.FailureReason),
-	); err != nil {
+	if _, err := tx.Exec(ctx, insertStateSQL, stateArgs(want)...); err != nil {
 		return State{}, fmt.Errorf("lifecycle: create %s: insert: %w", in.Key, err)
 	}
 	if err := insertAudit(ctx, tx, want.Key(), "", want.Status, in, want.UpdatedAt); err != nil {
@@ -127,12 +119,94 @@ func (s *Store) RecordTransition(ctx context.Context, key Key, tr Transition) (S
 	if err != nil {
 		return State{}, fmt.Errorf("lifecycle: transition %s: %w", key, err)
 	}
-	next, changed, err := current.Apply(tr)
+	next, err := applyTransition(ctx, tx, current, tr)
 	if err != nil {
 		return State{}, fmt.Errorf("lifecycle: transition %s: %w", key, err)
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return State{}, fmt.Errorf("lifecycle: transition %s: commit: %w", key, err)
+	}
+	return next, nil
+}
+
+// AdoptAndRecord applies tr to key, adopting the state the facts prove
+// when no row exists. It is the fallback for a writer that finds a merge
+// request the store does not know: a draft created before the store, or
+// a lost first write.
+//
+// One call is one transaction. A missing row is inserted from the facts
+// and audited as an adoption (from_status is empty) before the transition
+// is applied on top; an existing row is left untouched and only the
+// transition is applied, so a writer can call this unconditionally and a
+// retry stays a content-idempotent no-op. A concurrent adopter loses the
+// insert to the primary key and then applies its transition to the row
+// the winner committed. A corrupt or unknown-version row is refused with
+// the model's clear error, never overwritten or guessed.
+func (s *Store) AdoptAndRecord(ctx context.Context, a Adoption) (State, error) {
+	key := a.Facts.Key
+	if err := key.Validate(); err != nil {
+		return State{}, err
+	}
+	if a.Facts.At.IsZero() {
+		a.Facts.At = time.Now().UTC()
+	}
+	if a.Transition.At.IsZero() {
+		a.Transition.At = a.Facts.At
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return State{}, fmt.Errorf("lifecycle: adopt %s: begin: %w", key, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	current, err := readForUpdate(ctx, tx, key)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		adopted, buildErr := a.Facts.State()
+		if buildErr != nil {
+			return State{}, fmt.Errorf("lifecycle: adopt %s: %w", key, buildErr)
+		}
+		tag, insertErr := tx.Exec(ctx, insertAdoptedStateSQL, stateArgs(adopted)...)
+		if insertErr != nil {
+			return State{}, fmt.Errorf("lifecycle: adopt %s: insert: %w", key, insertErr)
+		}
+		if tag.RowsAffected() == 0 {
+			// A concurrent writer adopted the key first; use its row.
+			current, err = readForUpdate(ctx, tx, key)
+			if err != nil {
+				return State{}, fmt.Errorf("lifecycle: adopt %s: %w", key, err)
+			}
+		} else {
+			if auditErr := insertAudit(ctx, tx, key, "", adopted.Status, a, adopted.UpdatedAt); auditErr != nil {
+				return State{}, fmt.Errorf("lifecycle: adopt %s: %w", key, auditErr)
+			}
+			current = adopted
+		}
+	case err != nil:
+		return State{}, fmt.Errorf("lifecycle: adopt %s: %w", key, err)
+	}
+
+	next, err := applyTransition(ctx, tx, current, a.Transition)
+	if err != nil {
+		return State{}, fmt.Errorf("lifecycle: adopt %s: %w", key, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return State{}, fmt.Errorf("lifecycle: adopt %s: commit: %w", key, err)
+	}
+	return next, nil
+}
+
+// applyTransition validates and applies one transition to the locked
+// row, writes the compare-and-swap update and the audit row, and returns
+// the resulting state. A content-idempotent replay returns current
+// unchanged and writes nothing.
+func applyTransition(ctx context.Context, tx pgx.Tx, current State, tr Transition) (State, error) {
+	next, changed, err := current.Apply(tr)
+	if err != nil {
+		return State{}, err
+	}
 	if !changed {
-		// A retried activity replaying the same content is a no-op.
 		return current, nil
 	}
 
@@ -146,16 +220,13 @@ func (s *Store) RecordTransition(ctx context.Context, key Key, tr Transition) (S
 		string(current.Status), current.Version,
 	)
 	if err != nil {
-		return State{}, fmt.Errorf("lifecycle: transition %s: update: %w", key, err)
+		return State{}, fmt.Errorf("update: %w", err)
 	}
 	if tag.RowsAffected() != 1 {
-		return State{}, fmt.Errorf("%w: %s changed while transitioning", ErrConflict, key)
+		return State{}, fmt.Errorf("%w: %s changed while transitioning", ErrConflict, current.Key())
 	}
-	if err := insertAudit(ctx, tx, key, current.Status, next.Status, tr, next.UpdatedAt); err != nil {
-		return State{}, fmt.Errorf("lifecycle: transition %s: %w", key, err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return State{}, fmt.Errorf("lifecycle: transition %s: commit: %w", key, err)
+	if err := insertAudit(ctx, tx, current.Key(), current.Status, next.Status, tr, next.UpdatedAt); err != nil {
+		return State{}, err
 	}
 	return next, nil
 }
@@ -296,6 +367,20 @@ func sameStart(existing, want State) bool {
 		existing.Status == want.Status
 }
 
+// stateArgs orders a State's columns for insertStateSQL and
+// insertAdoptedStateSQL (the key columns first, then the state columns
+// scanState reads).
+func stateArgs(s State) []any {
+	return []any{
+		s.Provider, s.Repository, s.ImplementBranch,
+		s.Version, s.TaskID, s.TaskPath, s.BaseBranch, s.TaskCommit,
+		nullableInt64(s.MRNumber), nullableString(s.MRURL), commitsArg(s.WorkCommits),
+		nullableInt64(s.HandOffCommentID), s.HandOffRound,
+		nullableString(s.RefinerAnswerCommit), nullableInt64(s.RefinerAnswerCommentID),
+		string(s.Status), s.UpdatedAt, nullableString(s.FailureReason),
+	}
+}
+
 // nullableInt64 maps the model's zero to SQL NULL so an absent value is
 // absent in the schema, not a fake number. Reads COALESCE it back to zero.
 func nullableInt64(v int64) any {
@@ -359,6 +444,12 @@ const insertStateSQL = `
 		$14, $15,
 		$16, $17, $18
 	)`
+
+// insertAdoptedStateSQL inserts an adopted row and yields to a concurrent
+// adopter instead of failing: the winner's row is read back and the
+// transition is applied to it.
+const insertAdoptedStateSQL = insertStateSQL + `
+	ON CONFLICT (provider, repository, implement_branch) DO NOTHING`
 
 const updateStateSQL = `
 	UPDATE implementations SET

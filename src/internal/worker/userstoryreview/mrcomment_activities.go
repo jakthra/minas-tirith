@@ -87,6 +87,10 @@ type FindRefinementOutput struct {
 	// Redelivering a comment whose run failed after committing but
 	// before responding is still safe.
 	AlreadyProcessed bool `json:"already_processed"`
+	// MRURL is the merge request's page on the provider, when the
+	// provider reported one. Adoption of a draft implementation's state
+	// records it.
+	MRURL string `json:"mr_url,omitempty"`
 	// RefinementBranch is the merge request's head branch: the refine/*
 	// branch carrying the refinement tickets.
 	RefinementBranch string `json:"refinement_branch,omitempty"`
@@ -134,6 +138,7 @@ func (a *Activities) FindRefinement(ctx context.Context, in FindRefinementInput)
 	}
 
 	out := FindRefinementOutput{
+		MRURL:            mr.URL,
 		RefinementBranch: mr.Head,
 		BaseBranch:       mr.Base,
 	}
@@ -287,18 +292,32 @@ func (a *Activities) FindRefinement(ctx context.Context, in FindRefinementInput)
 // implementation MR title ("Implement (draft) TASK-030: ..."), returning
 // 0 when the title carries no usable id.
 func implementationTaskID(title string) int {
-	rest, ok := strings.CutPrefix(strings.TrimSpace(title), ImplementationDraftTitlePrefix)
-	if !ok {
+	id := implementationTaskIDText(title)
+	if id == "" {
 		return 0
 	}
-	id, _, _ := strings.Cut(rest, ":")
-	id = strings.ToUpper(strings.TrimSpace(id))
-	id = strings.TrimPrefix(id, "TASK-")
-	n, err := strconv.Atoi(id)
+	n, err := strconv.Atoi(strings.TrimPrefix(id, "TASK-"))
 	if err != nil {
 		return 0
 	}
 	return n
+}
+
+// implementationTaskIDText returns the backlog task id literal a draft
+// implementation MR title carries, e.g. "TASK-030", or "" when the title
+// carries no usable id. Adoption records the literal, so the state keeps
+// the id the merge request shows.
+func implementationTaskIDText(title string) string {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(title), ImplementationDraftTitlePrefix)
+	if !ok {
+		return ""
+	}
+	id, _, _ := strings.Cut(rest, ":")
+	id = strings.ToUpper(strings.TrimSpace(id))
+	if _, err := strconv.Atoi(strings.TrimPrefix(id, "TASK-")); err != nil {
+		return ""
+	}
+	return id
 }
 
 // findTaskPaths returns the backlog task files on branch whose task id is

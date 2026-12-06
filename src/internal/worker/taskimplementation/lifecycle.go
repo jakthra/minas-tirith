@@ -63,9 +63,22 @@ func recordImplementationOutcome(ctx workflow.Context, in Input, impl TaskImplem
 		tr.HandOffCommentID = impl.MergeRequest.RefinerCommentID
 	}
 
+	// Adoption is the fallback for a lost start write: if the row is
+	// missing, the task facts prove the implementation_started state and
+	// the transition is applied on top. When the start row exists this is
+	// exactly RecordTransition.
 	var state lifecycle.State
-	if err := workflow.ExecuteActivity(ctx, lifecycle.RecordTransitionName,
-		lifecycleKey(in, impl.Branch), tr).Get(ctx, &state); err != nil {
+	if err := workflow.ExecuteActivity(ctx, lifecycle.AdoptName, lifecycle.Adoption{
+		Facts: lifecycle.AdoptionFacts{
+			Key:        lifecycleKey(in, impl.Branch),
+			TaskID:     impl.TaskID,
+			TaskPath:   impl.TaskPath,
+			BaseBranch: in.Branch,
+			TaskCommit: in.SHA,
+			At:         workflow.Now(ctx),
+		},
+		Transition: tr,
+	}).Get(ctx, &state); err != nil {
 		return fmt.Errorf("record implementation outcome for %s: %w", impl.TaskID, err)
 	}
 	return nil

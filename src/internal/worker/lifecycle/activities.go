@@ -18,6 +18,9 @@ const (
 	// RecordTransitionName applies one validated transition to an
 	// existing implementation.
 	RecordTransitionName = "lifecycle.recordTransition"
+	// AdoptName applies a transition, first adopting the state an
+	// existing merge request proves when no row exists.
+	AdoptName = "lifecycle.adopt"
 	// ReadName reads one implementation's current state.
 	ReadName = "lifecycle.read"
 )
@@ -63,6 +66,19 @@ func (a *Activities) RecordTransition(ctx context.Context, key Key, tr Transitio
 	}
 	logActivity(ctx, "recording lifecycle transition", key)
 	return a.store.RecordTransition(ctx, key, tr)
+}
+
+// AdoptAndRecord applies a transition, adopting the state the facts
+// prove when the implementation has no row yet. A missing row for a
+// pre-existing draft merge request (or a lost first write) therefore
+// records the state instead of failing the run; an existing corrupt or
+// unknown-version row is still refused.
+func (a *Activities) AdoptAndRecord(ctx context.Context, ad Adoption) (State, error) {
+	if a.store == nil {
+		return State{}, fmt.Errorf("lifecycle: adopt: no store configured")
+	}
+	logActivity(ctx, "adopting lifecycle state", ad.Facts.Key)
+	return a.store.AdoptAndRecord(ctx, ad)
 }
 
 // Read returns the current state of one implementation. A missing or

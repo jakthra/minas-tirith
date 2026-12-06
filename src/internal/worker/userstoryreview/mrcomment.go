@@ -635,18 +635,47 @@ func MrCommentProcessorWorkflow(ctx workflow.Context, in MrCommentInput) (MrComm
 // compares the transition against the row and applies it atomically, so
 // a replay with the same commit and comment is a no-op and an illegal
 // move fails the activity with a clear error.
+//
+// A draft merge request created before the store existed has no row to
+// move. The write therefore adopts the awaiting_refiner state the merge
+// request proves (its number and URL, the task from its title, the task
+// commit from the implement branch, the answer commit as the branch's
+// work commit, and the answered comment as the hand-off) before the
+// transition is applied. Adoption never creates a second merge request,
+// reverts work, or overwrites an existing row.
 func recordRefinerAnswer(ctx workflow.Context, in MrCommentInput, found FindRefinementOutput, commentID int64, commit string) error {
 	key := lifecycle.Key{
 		Provider:        in.Provider,
 		Repository:      in.Repository,
 		ImplementBranch: found.RefinementBranch,
 	}
+	taskID := implementationTaskIDText(in.MRTitle)
+	if taskID == "" {
+		return fmt.Errorf("record refiner answer for %s: merge request title %q carries no task id", key, in.MRTitle)
+	}
+	if len(found.TaskPaths) == 0 {
+		return fmt.Errorf("record refiner answer for %s: merge request carries no task file", key)
+	}
 	var state lifecycle.State
-	if err := workflow.ExecuteActivity(ctx, lifecycle.RecordTransitionName, key, lifecycle.Transition{
-		To:                     lifecycle.StatusRefinerAnswerRecorded,
-		RefinerAnswerCommit:    commit,
-		RefinerAnswerCommentID: commentID,
-		At:                     workflow.Now(ctx),
+	if err := workflow.ExecuteActivity(ctx, lifecycle.AdoptName, lifecycle.Adoption{
+		Facts: lifecycle.AdoptionFacts{
+			Key:              key,
+			TaskID:           taskID,
+			TaskPath:         found.TaskPaths[0],
+			BaseBranch:       found.BaseBranch,
+			MRNumber:         in.MRNumber,
+			MRURL:            found.MRURL,
+			WorkCommits:      []string{commit},
+			HandOffCommentID: commentID,
+			HandOffRound:     1,
+			At:               workflow.Now(ctx),
+		},
+		Transition: lifecycle.Transition{
+			To:                     lifecycle.StatusRefinerAnswerRecorded,
+			RefinerAnswerCommit:    commit,
+			RefinerAnswerCommentID: commentID,
+			At:                     workflow.Now(ctx),
+		},
 	}).Get(ctx, &state); err != nil {
 		return fmt.Errorf("record refiner answer for %s: %w", key, err)
 	}
