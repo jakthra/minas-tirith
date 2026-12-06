@@ -45,6 +45,13 @@ postgres-up:
     @i=0; until podman compose exec -T postgres sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null 2>&1; do i=$((i+1)); if [ "$i" -ge 60 ]; then echo "postgres did not become ready" >&2; exit 1; fi; sleep 1; done
     @echo "Postgres ready for the worker (see POSTGRES_DSN in src/.env.example)."
 
+# Run Goose against the dev Postgres with the same migration files the
+# worker embeds. action is any goose command: status (default), up, down,
+# or "down-to 0". Override the DSN with POSTGRES_DSN.
+[working-directory('src')]
+postgres-migrate action="status" dsn=env_var_or_default("POSTGRES_DSN", "postgres://minas:minas@localhost:5432/minas_tirith?sslmode=disable"):
+    go run github.com/pressly/goose/v3/cmd/goose@v3.30.2 -dir internal/worker/lifecycle/migrations postgres "{{dsn}}" {{action}}
+
 # Commit a sample user story to the template repository and push it to the dev Forgejo.
 commit-sample-story:
     ./scripts/commit-sample-story.sh

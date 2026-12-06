@@ -1,14 +1,17 @@
 // Package lifecycle is the provider-independent state model of one task
-// implementation's life cycle: the versioned State, its validation, the
-// implementation Key, the declarative transition graph, and the
-// content-idempotent business transitions that move it.
+// implementation's life cycle, its durable Postgres store, and the Goose
+// migration set that defines the schema: the versioned State, its
+// validation, the implementation Key, the declarative transition graph,
+// the content-idempotent business transitions that move it, and the
+// transactional store that applies them.
 //
-// The package is pure — it imports no provider, database, or workflow
-// package. The Postgres store persists State values and applies
-// transitions inside compare-and-swap transactions, and the Temporal
-// activities carry them across workflow boundaries, so both depend on
-// this single model instead of each encoding statuses and legal
-// transitions themselves.
+// The model files (state.go, machine.go, transition.go) are pure — they
+// import no provider, database, or workflow package. The store
+// (store.go) and migrations (migrate.go, migrations/*.sql) depend on the
+// model, never the other way around. The Temporal activities carry
+// transitions across workflow boundaries, so agents depend on this single
+// model instead of each encoding statuses and legal transitions
+// themselves.
 package lifecycle
 
 import (
