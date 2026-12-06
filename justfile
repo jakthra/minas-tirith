@@ -33,9 +33,17 @@ temporal-dev:
     temporal server start-dev
 
 # Start the dev Forgejo instance (origin of the template repository).
+# The compose stack also starts the dev Postgres database.
 [working-directory('forgejo')]
 forgejo-up:
     podman compose up -d
+
+# Start the dev Postgres database and wait until it reports ready.
+[working-directory('forgejo')]
+postgres-up:
+    podman compose up -d postgres
+    @i=0; until podman compose exec -T postgres sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null 2>&1; do i=$((i+1)); if [ "$i" -ge 60 ]; then echo "postgres did not become ready" >&2; exit 1; fi; sleep 1; done
+    @echo "Postgres ready for the worker (see POSTGRES_DSN in src/.env.example)."
 
 # Commit a sample user story to the template repository and push it to the dev Forgejo.
 commit-sample-story:

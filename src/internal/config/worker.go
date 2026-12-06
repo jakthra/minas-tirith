@@ -37,6 +37,12 @@ const (
 	DefaultLLMModel   = "mistral-small-latest"
 )
 
+// Postgres environment variables recognized by the worker: the
+// lifecycle state store's database.
+const (
+	EnvPostgresDSN = "POSTGRES_DSN" // Postgres connection string
+)
+
 // ProviderConfig configures the Forgejo provider client the agent
 // activities use for repository access (fetch files, create branches,
 // commit, open merge requests).
@@ -63,6 +69,14 @@ type LLMConfig struct {
 	Model string
 }
 
+// PostgresConfig configures the lifecycle state store's Postgres
+// database connection.
+type PostgresConfig struct {
+	// DSN is the Postgres connection string, e.g.
+	// "postgres://minas:minas@localhost:5432/minas_tirith?sslmode=disable".
+	DSN string
+}
+
 // WorkerConfig is the agent worker configuration: the Temporal settings,
 // the Forgejo provider settings, and the LLM settings. The worker is a
 // pure Temporal worker: it polls task queues and executes workflows and
@@ -74,6 +88,8 @@ type WorkerConfig struct {
 	Provider ProviderConfig
 	// LLM configures the LLM client used by agent activities.
 	LLM LLMConfig
+	// Postgres configures the lifecycle state store database.
+	Postgres PostgresConfig
 }
 
 // LoadWorker builds the worker configuration from args, the shell
@@ -98,6 +114,8 @@ func LoadWorker(args []string) (*WorkerConfig, error) {
 		"LLM provider API key for agent reasoning (env LLM_API_KEY)")
 	llmModel := fs.String("llm-model", "",
 		"LLM model for agent reasoning (env LLM_MODEL, default \"mistral-small-latest\")")
+	postgresDSN := fs.String("postgres-dsn", "",
+		"Postgres connection string for the lifecycle state store (env POSTGRES_DSN)")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -121,6 +139,9 @@ func LoadWorker(args []string) (*WorkerConfig, error) {
 			BaseURL: firstNonEmpty(*llmBaseURL, getenv(EnvLLMBaseURL), DefaultLLMBaseURL),
 			APIKey:  firstNonEmpty(*llmAPIKey, getenv(EnvLLMAPIKey)),
 			Model:   firstNonEmpty(*llmModel, getenv(EnvLLMModel), DefaultLLMModel),
+		},
+		Postgres: PostgresConfig{
+			DSN: firstNonEmpty(*postgresDSN, getenv(EnvPostgresDSN)),
 		},
 	}
 

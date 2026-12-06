@@ -55,6 +55,7 @@ environment variables.
 | `LLM_BASE_URL` | `-llm-base-url` | `https://api.mistral.ai/v1` | OpenAI-compatible LLM API the agent activities reason through (worker only; any OpenAI-compatible endpoint — Mistral, OpenAI, Ollama, vLLM, LM Studio, OpenRouter — works) |
 | `LLM_API_KEY` | `-llm-api-key` | — | LLM provider API key for agent reasoning (required once agent workflows consume the LLM client; TASK-7 wires it in) |
 | `LLM_MODEL` | `-llm-model` | `mistral-small-latest` | Model requested for agent reasoning (worker only) |
+| `POSTGRES_DSN` | `-postgres-dsn` | — | Postgres connection string for the lifecycle state store (worker only; the dev value is in `.env.example`, the dev database is `just postgres-up`) |
 
 Example:
 

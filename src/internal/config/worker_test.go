@@ -163,3 +163,42 @@ func TestLoadWorkerLLMConfig(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadWorkerPostgresConfig(t *testing.T) {
+	t.Setenv(EnvPostgresDSN, "")
+
+	t.Run("absent is empty", func(t *testing.T) {
+		cfg, err := LoadWorker(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := PostgresConfig{}
+		if cfg.Postgres != want {
+			t.Errorf("postgres = %+v, want %+v", cfg.Postgres, want)
+		}
+	})
+
+	t.Run("env", func(t *testing.T) {
+		t.Setenv(EnvPostgresDSN, "postgres://worker:secret@db.example.com:5432/lifecycle?sslmode=require")
+		cfg, err := LoadWorker(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := PostgresConfig{DSN: "postgres://worker:secret@db.example.com:5432/lifecycle?sslmode=require"}
+		if cfg.Postgres != want {
+			t.Errorf("postgres = %+v, want %+v", cfg.Postgres, want)
+		}
+	})
+
+	t.Run("flags win over env", func(t *testing.T) {
+		t.Setenv(EnvPostgresDSN, "postgres://env@db.example.com:5432/env")
+		cfg, err := LoadWorker([]string{"-postgres-dsn", "postgres://flag@db.example.com:5432/flag"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := PostgresConfig{DSN: "postgres://flag@db.example.com:5432/flag"}
+		if cfg.Postgres != want {
+			t.Errorf("postgres = %+v, want %+v", cfg.Postgres, want)
+		}
+	})
+}
