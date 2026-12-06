@@ -5,7 +5,7 @@ status: Done
 assignee:
   - '@opencode'
 created_date: '2026-12-06 15:56'
-updated_date: '2026-12-06 16:01'
+updated_date: '2026-12-06 16:17'
 labels:
   - lifecycle
   - model
@@ -13,7 +13,11 @@ milestone: m-0
 dependencies: []
 references:
   - src/internal/worker/lifecycle
+  - src/internal/statemachine
 modified_files:
+  - src/internal/statemachine/statemachine.go
+  - src/internal/statemachine/statemachine_test.go
+  - src/internal/worker/lifecycle/machine.go
   - src/internal/worker/lifecycle/state.go
   - src/internal/worker/lifecycle/transition.go
   - src/internal/worker/lifecycle/state_test.go
@@ -49,6 +53,8 @@ TASK-32 needs one versioned state model that the implementation agent, the refin
 
 <!-- SECTION:NOTES:BEGIN -->
 Added the pure lifecycle model package src/internal/worker/lifecycle: state.go (StateVersion=1, six Status constants, Key=provider+repository+implement branch, State with all AC#2 fields, NewState, Validate with version/missing-field/per-status/cross-field checks, sentinel errors) and transition.go (7-entry transition matrix, LegalTransition/LegalTransitions, Transition payload, content-idempotent State.Apply that increments the hand-off round on awaiting_refiner and appends/dedupes work commits). Tests are table-driven: JSON round trip for all six statuses, every legal and every illegal transition pair, idempotent replay, same-status-conflicting-payload refusal, new hand-off round history, missing/corrupt/inconsistent validation, and constructor field rejection. go vet and go test ./internal/worker/lifecycle -count=1 pass; full go test ./... -count=1 passes.
+
+Refactor after review: separated the payload-free state graph from the business transitions. New package src/internal/statemachine provides a generic Machine[S] (states, edges, Allows/Targets/Terminal, construction validation) that knows nothing about transition causes or payloads. lifecycle/machine.go now owns only the status graph and terminality, and lifecycle/transition.go owns the business Transition payload and Apply, asking the machine for legality. Status.Valid and Status.Terminal delegate to the machine, removing the hardcoded second source of truth. New statemachine unit tests cover graph validation, Allows/Targets/Terminal, unknown states, and copy semantics; all lifecycle tests still pass. go vet and full go test ./... pass.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

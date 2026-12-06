@@ -289,8 +289,8 @@ func TestTransitionMatrix(t *testing.T) {
 		StatusAwaitingRefiner:       {StatusRefinerAnswerRecorded},
 		StatusRefinerAnswerRecorded: {StatusImplementationResumed},
 		StatusImplementationResumed: {StatusAwaitingRefiner, StatusReadyForReview, StatusTerminalFailure},
-		StatusReadyForReview:        nil,
-		StatusTerminalFailure:       nil,
+		StatusReadyForReview:        {},
+		StatusTerminalFailure:       {},
 	}
 	if got := LegalTransitions(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("matrix = %+v, want %+v", got, want)

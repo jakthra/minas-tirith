@@ -1,7 +1,7 @@
 // Package lifecycle is the provider-independent state model of one task
 // implementation's life cycle: the versioned State, its validation, the
-// implementation Key, and the transition matrix with content-idempotent
-// application.
+// implementation Key, the state machine that defines legal moves, and the
+// content-idempotent business transitions that move it.
 //
 // The package is pure — it imports no provider, database, or workflow
 // package. The Postgres store persists State values and applies
@@ -59,21 +59,16 @@ var AllStatuses = []Status{
 	StatusTerminalFailure,
 }
 
-// Valid reports whether s is a status this model defines.
+// Valid reports whether s is a status the life-cycle machine declares.
 func (s Status) Valid() bool {
-	switch s {
-	case StatusImplementationStarted, StatusAwaitingRefiner,
-		StatusRefinerAnswerRecorded, StatusImplementationResumed,
-		StatusReadyForReview, StatusTerminalFailure:
-		return true
-	}
-	return false
+	return Lifecycle.Has(s)
 }
 
-// Terminal reports whether s ends the life cycle. The row still persists
-// after a terminal status; only further transitions stop.
+// Terminal reports whether s ends the life cycle: the machine declares it
+// with no outgoing edge. The row still persists after a terminal status;
+// only further transitions stop.
 func (s Status) Terminal() bool {
-	return s == StatusReadyForReview || s == StatusTerminalFailure
+	return Lifecycle.Terminal(s)
 }
 
 // Sentinel errors the store and activities classify a failure by. Every
@@ -86,8 +81,8 @@ var (
 	// ErrInvalidState is a State that is missing a required field or is
 	// internally inconsistent.
 	ErrInvalidState = errors.New("lifecycle: invalid state")
-	// ErrIllegalTransition is a transition the matrix does not allow from
-	// the current status.
+	// ErrIllegalTransition is a transition the state machine does not
+	// allow from the current status.
 	ErrIllegalTransition = errors.New("lifecycle: illegal transition")
 )
 

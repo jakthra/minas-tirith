@@ -6,62 +6,12 @@ import (
 	"time"
 )
 
-// This file holds the transition matrix — the only place the legal moves
-// between statuses are defined — and Apply, the pure function that
-// applies one transition to a validated state. The store wraps Apply in a
-// compare-and-swap transaction; workflow and activity code never changes
-// a status directly.
-
-// transitionMatrix maps each status to the statuses it may move to. A
-// transition absent from this table is illegal and is refused, never
-// coerced. StatusImplementationStarted is initial-only: it is never a
-// transition target.
-var transitionMatrix = map[Status]map[Status]bool{
-	// 1-2: the implementation agent records the MR submission outcome.
-	StatusImplementationStarted: {
-		StatusReadyForReview:  true, // complete implementation
-		StatusAwaitingRefiner: true, // partial (draft) implementation
-	},
-	// 3: the refiner agent answers the implementation-draft hand-off.
-	StatusAwaitingRefiner: {
-		StatusRefinerAnswerRecorded: true,
-	},
-	// 4: TASK-31's resume run starts for the answered hand-off.
-	StatusRefinerAnswerRecorded: {
-		StatusImplementationResumed: true,
-	},
-	// 5-7: the resumed implementation completes, asks a further
-	// question, or fails terminally.
-	StatusImplementationResumed: {
-		StatusReadyForReview:  true,
-		StatusAwaitingRefiner: true,
-		StatusTerminalFailure: true,
-	},
-	// Terminal statuses allow no further transition.
-	StatusReadyForReview:  {},
-	StatusTerminalFailure: {},
-}
-
-// LegalTransition reports whether the matrix allows from -> to.
-func LegalTransition(from, to Status) bool {
-	return transitionMatrix[from][to]
-}
-
-// LegalTransitions returns a copy of the matrix, keyed by from-status and
-// listing targets in AllStatuses order. It exists for documentation and
-// tests; callers must not use it to write state.
-func LegalTransitions() map[Status][]Status {
-	out := make(map[Status][]Status, len(transitionMatrix))
-	for _, from := range AllStatuses {
-		out[from] = nil
-		for _, to := range AllStatuses {
-			if LegalTransition(from, to) {
-				out[from] = append(out[from], to)
-			}
-		}
-	}
-	return out
-}
+// This file holds the business side of a transition: the payload that
+// one cause records and Apply, the pure function that applies it to a
+// validated state. The legal moves themselves live in machine.go; Apply
+// asks the machine and refuses any move it does not allow. The store
+// wraps Apply in a compare-and-swap transaction; workflow and activity
+// code never changes a status directly.
 
 // Transition is one requested move between statuses together with the
 // fields that move records. A transition carries only the fields its
@@ -95,8 +45,9 @@ type Transition struct {
 // target status and every field's payload value is already recorded, it
 // returns s unchanged with changed=false, so a retried activity that
 // replays the same transition is safe. Otherwise the move must be legal
-// in the matrix; an illegal move returns ErrIllegalTransition and is
-// never coerced. The returned state is validated, so a transition that
+// in the state machine (machine.go); an illegal move returns
+// ErrIllegalTransition and is never coerced. The returned state is
+// validated, so a transition that
 // would produce an inconsistent state fails instead of being written.
 func (s State) Apply(t Transition) (State, bool, error) {
 	if err := s.Validate(); err != nil {
