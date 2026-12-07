@@ -67,10 +67,17 @@ interface ImplementationRow {
 }
 
 /**
- * Matches the watched project (the route segment, e.g. BeanieGenie) to the
+ * Matches watched projects (the route segment, e.g. BeanieGenie) to the
  * provider's full repository name (e.g. root/BeanieGenie). The project is the
  * repository name's last path segment.
+ *
+ * The summary binds the whole watched-project list, so it must compare with
+ * `ANY($1)`; `= $1` would compare the text column to the array's literal
+ * representation and never match.
  */
+const PROJECT_MATCH_ANY = `regexp_replace(repository, '^.*/', '') = ANY($1)`;
+
+/** Matches one watched project, bound as a scalar parameter. */
 const PROJECT_MATCH = `regexp_replace(repository, '^.*/', '') = $1`;
 
 @Injectable()
@@ -104,7 +111,7 @@ export class LifecycleStateService implements OnModuleDestroy {
       const result = await this.pool.query(
         `SELECT repository, status, COUNT(*)::int AS count, MAX(updated_at) AS last_updated_at
            FROM implementations
-          WHERE ${PROJECT_MATCH}
+          WHERE ${PROJECT_MATCH_ANY}
           GROUP BY repository, status`,
         [projects],
       );

@@ -12,74 +12,96 @@ import type { LifecycleImplementation } from './lifecycle-state.service.js';
 
 export type LifecycleTone = 'attention' | 'active' | 'complete' | 'idle' | 'unknown';
 
-/** Statuses that need an operator decision. */
-const ATTENTION_STATUSES = new Set(['awaiting_user', 'terminal_failure']);
+/** A position in the implementation cycle, in the order work passes through it. */
+type CycleStageKey = 'implementation' | 'refiner' | 'review';
 
-/** Statuses with work in flight that needs no operator action yet. */
-const ACTIVE_STATUSES = new Set([
-  'implementation_started',
-  'awaiting_refiner',
-  'refiner_answer_recorded',
-  'implementation_resumed',
-]);
+interface StatusDefinition {
+  label: string;
+  tone: LifecycleTone;
+  /** Per-status summary ordering; lower comes first. */
+  order: number;
+  /** The cycle stage the status sits in, or null for an out-of-band outcome. */
+  stage: CycleStageKey | null;
+}
 
-const STATUS_LABELS: Record<string, string> = {
-  implementation_started: 'Implementation started',
-  awaiting_refiner: 'Awaiting refiner',
-  awaiting_user: 'Awaiting user',
-  refiner_answer_recorded: 'Refiner answer recorded',
-  implementation_resumed: 'Implementation resumed',
-  ready_for_review: 'Ready for review',
-  terminal_failure: 'Terminal failure',
+/**
+ * The one status model every view derives from. Labels, tones, aggregate
+ * ordering, and cycle progress all read this table, so the sidebar, the
+ * watched list, and the repository page cannot disagree.
+ */
+const STATUS_DEFINITIONS: Record<string, StatusDefinition> = {
+  awaiting_user: {
+    label: 'Awaiting user',
+    tone: 'attention',
+    order: 0,
+    stage: 'refiner',
+  },
+  terminal_failure: {
+    label: 'Terminal failure',
+    tone: 'attention',
+    order: 1,
+    stage: null,
+  },
+  implementation_started: {
+    label: 'Implementation started',
+    tone: 'active',
+    order: 2,
+    stage: 'implementation',
+  },
+  awaiting_refiner: {
+    label: 'Awaiting refiner',
+    tone: 'active',
+    order: 3,
+    stage: 'refiner',
+  },
+  refiner_answer_recorded: {
+    label: 'Refiner answer recorded',
+    tone: 'active',
+    order: 4,
+    stage: 'refiner',
+  },
+  implementation_resumed: {
+    label: 'Implementation resumed',
+    tone: 'active',
+    order: 5,
+    stage: 'refiner',
+  },
+  ready_for_review: {
+    label: 'Ready for review',
+    tone: 'complete',
+    order: 6,
+    stage: 'review',
+  },
 };
 
 /** A human-readable label for a lifecycle status, known or not. */
 export function statusLabel(status: string): string {
-  return STATUS_LABELS[status] ?? status;
+  return STATUS_DEFINITIONS[status]?.label ?? status;
 }
 
 /** The visual grouping of one lifecycle status. */
 export function statusTone(status: string): LifecycleTone {
-  if (ATTENTION_STATUSES.has(status)) {
-    return 'attention';
-  }
-  if (ACTIVE_STATUSES.has(status)) {
-    return 'active';
-  }
-  if (status === 'ready_for_review') {
-    return 'complete';
-  }
-  return 'unknown';
+  return STATUS_DEFINITIONS[status]?.tone ?? 'unknown';
 }
 
 /** The visual grouping of a repository from its per-status counts. */
 export function summaryTone(counts: Record<string, number>): LifecycleTone {
-  const statuses = Object.keys(counts).filter((status) => counts[status] > 0);
+  const statuses = presentStatuses(counts);
   if (statuses.length === 0) {
     return 'idle';
   }
-  if (statuses.some((status) => ATTENTION_STATUSES.has(status))) {
+  const tones = statuses.map(statusTone);
+  if (tones.includes('attention')) {
     return 'attention';
   }
-  if (statuses.some((status) => ACTIVE_STATUSES.has(status))) {
+  if (tones.includes('active')) {
     return 'active';
   }
-  if (statuses.every((status) => status === 'ready_for_review')) {
+  if (tones.every((tone) => tone === 'complete')) {
     return 'complete';
   }
   return 'unknown';
 }
-
-/** Statuses in life-cycle order, used by per-status summaries. */
-const STATUS_ORDER = [
-  'awaiting_user',
-  'terminal_failure',
-  'implementation_started',
-  'awaiting_refiner',
-  'refiner_answer_recorded',
-  'implementation_resumed',
-  'ready_for_review',
-];
 
 /** One status and how many implementations are in it. */
 export interface StatusCount {
@@ -94,17 +116,17 @@ export interface StatusCount {
  * work in flight, then complete, then any status this UI does not know.
  */
 export function statusSummary(counts: Record<string, number>): StatusCount[] {
-  const present = Object.keys(counts).filter((status) => counts[status] > 0);
+  const present = presentStatuses(counts);
   present.sort((a, b) => {
-    const ia = STATUS_ORDER.indexOf(a);
-    const ib = STATUS_ORDER.indexOf(b);
-    if (ia !== -1 && ib !== -1) {
+    const ia = STATUS_DEFINITIONS[a]?.order;
+    const ib = STATUS_DEFINITIONS[b]?.order;
+    if (ia !== undefined && ib !== undefined) {
       return ia - ib;
     }
-    if (ia !== -1) {
+    if (ia !== undefined) {
       return -1;
     }
-    if (ib !== -1) {
+    if (ib !== undefined) {
       return 1;
     }
     return a.localeCompare(b);
@@ -126,9 +148,9 @@ export interface LifecycleBadge {
 /** Builds the sidebar/list badge from a repository's status counts. */
 export function summaryBadge(counts: Record<string, number>): LifecycleBadge {
   const tone = summaryTone(counts);
-  const attention = countOf(counts, ATTENTION_STATUSES);
-  const active = countOf(counts, ACTIVE_STATUSES);
-  const complete = counts.ready_for_review ?? 0;
+  const attention = countOfTone(counts, 'attention');
+  const active = countOfTone(counts, 'active');
+  const complete = countOfTone(counts, 'complete');
 
   switch (tone) {
     case 'attention':
@@ -144,12 +166,116 @@ export function summaryBadge(counts: Record<string, number>): LifecycleBadge {
   }
 }
 
-function countOf(counts: Record<string, number>, statuses: Set<string>): number {
+function presentStatuses(counts: Record<string, number>): string[] {
+  return Object.keys(counts).filter((status) => counts[status] > 0);
+}
+
+function countOfTone(counts: Record<string, number>, tone: LifecycleTone): number {
   let total = 0;
-  for (const status of statuses) {
-    total += counts[status] ?? 0;
+  for (const status of presentStatuses(counts)) {
+    if (statusTone(status) === tone) {
+      total += counts[status] ?? 0;
+    }
   }
   return total;
+}
+
+/** The hand-off rounds the cycle allows before it parks for a human. */
+export const MAX_HAND_OFF_ROUNDS = 3;
+
+/** How one stage of the cycle relates to the current status. */
+export type CycleStageState = 'complete' | 'current' | 'upcoming';
+
+/** One stage in the implementation cycle. */
+export interface CycleStage {
+  key: string;
+  label: string;
+  state: CycleStageState;
+}
+
+/** Progress through the implementation cycle, derived from one row. */
+export interface CycleProgress {
+  /** False when the UI does not know the status; no stage is claimed. */
+  known: boolean;
+  /** True for terminal_failure, which has no stage progress. */
+  failed: boolean;
+  /** Ordered stages; empty when progress cannot be derived. */
+  stages: CycleStage[];
+  /** What the state means and what happens next, or null. */
+  detail: string | null;
+  /** The current refiner hand-off round and its bound, when relevant. */
+  handOff: { round: number; bound: number } | null;
+}
+
+/** Cycle stages in the order work passes through them. */
+const CYCLE_STAGES: { key: CycleStageKey; label: string }[] = [
+  { key: 'implementation', label: 'Implementation' },
+  { key: 'refiner', label: 'Refiner hand-off' },
+  { key: 'review', label: 'Ready for review' },
+];
+
+/**
+ * Derives progress from the row's status and hand-off round only. Nothing is
+ * inferred from branch names or merge-request prose, and an unknown status
+ * claims no stage at all.
+ */
+export function cycleProgress(status: string, handOffRound: number): CycleProgress {
+  const definition = STATUS_DEFINITIONS[status];
+  const round = Math.max(0, Math.trunc(handOffRound));
+
+  if (!definition) {
+    return {
+      known: false,
+      failed: false,
+      stages: [],
+      detail: 'This lifecycle state is not known to this version of the UI, so progress cannot be shown.',
+      handOff: null,
+    };
+  }
+
+  if (status === 'terminal_failure') {
+    return {
+      known: true,
+      failed: true,
+      stages: [],
+      detail: 'The implementation stopped on a non-retryable failure.',
+      handOff: null,
+    };
+  }
+
+  const current = CYCLE_STAGES.findIndex((stage) => stage.key === definition.stage);
+  const done = status === 'ready_for_review';
+  const stages: CycleStage[] = CYCLE_STAGES.map((stage, index) => ({
+    key: stage.key,
+    label: stage.label,
+    state: done || index < current ? 'complete' : index === current ? 'current' : 'upcoming',
+  }));
+
+  const handOff = definition.stage === 'refiner' ? { round, bound: MAX_HAND_OFF_ROUNDS } : null;
+  const detail = progressDetail(status, round);
+
+  return { known: true, failed: false, stages, detail, handOff };
+}
+
+function progressDetail(status: string, round: number): string | null {
+  switch (status) {
+    case 'implementation_started':
+      return 'Branch created; waiting for the implementation merge request.';
+    case 'awaiting_refiner':
+      return 'Waiting for the refiner to answer this hand-off round.';
+    case 'refiner_answer_recorded':
+      return 'Refiner answered; waiting for the resume run.';
+    case 'implementation_resumed':
+      return 'A resume run is acting on the recorded refiner answer.';
+    case 'awaiting_user':
+      return round >= MAX_HAND_OFF_ROUNDS
+        ? 'A human decision is pending: the 3-round hand-off bound is spent. Answer on the merge request to re-enter the cycle.'
+        : 'A human decision is pending: the refiner could not answer the hand-off. Answer on the merge request to re-enter the cycle.';
+    case 'ready_for_review':
+      return 'Cycle complete; ready for review.';
+    default:
+      return null;
+  }
 }
 
 /** One implementation ready for the repository view. */
@@ -159,6 +285,7 @@ export interface ImplementationView {
   status: string;
   statusLabel: string;
   tone: LifecycleTone;
+  progress: CycleProgress;
   mrNumber: number | null;
   mrUrl: string | null;
   handOffRound: number;
@@ -179,6 +306,7 @@ export function presentImplementation(
     status: implementation.status,
     statusLabel: statusLabel(implementation.status),
     tone: statusTone(implementation.status),
+    progress: cycleProgress(implementation.status, implementation.handOffRound),
     mrNumber: implementation.mrNumber,
     mrUrl: implementation.mrUrl,
     handOffRound: implementation.handOffRound,

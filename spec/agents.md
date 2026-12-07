@@ -10,7 +10,8 @@ implementation plus one `Register` call per binary.
 The `backlog.classifyCommit` activity reads the frontmatter of every backlog
 file a commit adds or modifies and classifies it as a **task** (`type: task`)
 or a **user story** (any other type). The id never decides — the backlog CLI
-names every item `TASK-NNN`, stories included.
+names every item `TASK-NNN`, stories included. The two agents are the
+**refine** and **implement** processes from [ontology.md](ontology.md).
 
 | Commit | Starts |
 | --- | --- |
@@ -26,6 +27,9 @@ implementation resume run (which still verifies it against the lifecycle
 state before acting).
 
 ## Refinement agent — `userStoryReviewWorkflow`
+
+This agent is the **refine** process: a story (requirement) in, tasks out. It
+does not produce a separate design artifact.
 
 - **Trigger**: a commit that adds or modifies a user story.
 - **Refinement**: fetches the story, generates implementation tickets with
@@ -43,6 +47,9 @@ state before acting).
   the user — see [lifecycle.md](lifecycle.md).
 
 ## Implementation agent — `taskImplementationWorkflow`
+
+This agent is the **implement** process: a task in, an implementation merge
+request out.
 
 - **Trigger**: a commit that adds or modifies a task.
 - **Context protocol**: the model requests its own repository context —

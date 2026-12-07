@@ -135,7 +135,7 @@ describe('LifecycleStateService', () => {
       status: 'ok',
       summaries: [{ project: 'BeanieGenie', counts: { awaiting_user: 1 }, total: 1 }],
     });
-    expect(db.calls[0]?.text).toContain("regexp_replace(repository, '^.*/', '') = $1");
+    expect(db.calls[0]?.text).toContain("regexp_replace(repository, '^.*/', '') = ANY($1)");
   });
 
   it('keeps statuses the UI does not know in the aggregate', async () => {

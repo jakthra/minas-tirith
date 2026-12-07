@@ -115,6 +115,16 @@ describe('Repository work-state page', () => {
           updated_at: new Date(),
           failure_reason: 'must not be shown for a non-failure',
         },
+        {
+          task_id: 'TASK-33',
+          implement_branch: 'implement/refine-ghi9012',
+          status: 'awaiting_refiner',
+          mr_number: 19,
+          mr_url: 'http://forgejo.test/root/BeanieGenie/pulls/19',
+          handoff_round: 2,
+          updated_at: new Date(),
+          failure_reason: null,
+        },
       ],
     });
     const app = await createApp(await config(watched), pool);
@@ -138,6 +148,13 @@ describe('Repository work-state page', () => {
       expect(response.text).not.toContain('must not be shown for a non-failure');
       expect(response.text).toContain('Implementations by status');
       expect(response.text).toContain('just now');
+      expect(response.text).toContain('Cycle failed');
+      expect(response.text).toContain('Implementation progress');
+      expect(response.text).toContain('progress__stage--current');
+      expect(response.text).toContain('progress__stage--complete');
+      expect(response.text).toContain('progress__stage--upcoming');
+      expect(response.text).toContain('aria-current="step"');
+      expect(response.text).toContain('impl__handoff');
       expect(response.text).toContain('href="/repositories/BeanieGenie"');
       expect(response.text).toContain('href="/repositories/Garden"');
       expect(response.text).toContain('nav-link__badge--attention');
@@ -235,6 +252,46 @@ describe('Repository work-state page', () => {
 
       expect(response.text).toContain('brand_new_state');
       expect(response.text).toContain('pill--unknown');
+      expect(response.text).toContain('Unknown lifecycle state');
+      expect(response.text).not.toContain('aria-current="step"');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('renders the pending human decision and hand-off bound for awaiting_user', async () => {
+    const now = new Date();
+    const app = await createApp(
+      await config(watched),
+      lifecyclePool({
+        summaries: [
+          { repository: 'root/BeanieGenie', status: 'awaiting_user', count: 1, last_updated_at: now },
+        ],
+        implementations: [
+          {
+            task_id: 'TASK-41',
+            implement_branch: 'implement/parked-jkl3456',
+            status: 'awaiting_user',
+            mr_number: 20,
+            mr_url: 'http://forgejo.test/root/BeanieGenie/pulls/20',
+            handoff_round: 3,
+            updated_at: now,
+            failure_reason: null,
+          },
+        ],
+      }),
+    );
+
+    try {
+      const response = await request(app.getHttpServer())
+        .get('/repositories/BeanieGenie')
+        .expect(200);
+
+      expect(response.text).toContain('Awaiting user');
+      expect(response.text).toContain('A human decision is pending');
+      expect(response.text).toContain('hand-off bound is spent');
+      expect(response.text).toContain('impl__handoff');
+      expect(response.text).toContain('Hand-off round');
     } finally {
       await app.close();
     }
@@ -265,6 +322,83 @@ describe('Repository work-state page', () => {
 
       expect(response.text).toContain('&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;');
       expect(response.text).not.toContain("<script>alert('xss')</script>");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('presents Requirements, Tasks, Implementation, Merged, and Released tabs in order with Implementation active by default', async () => {
+    const app = await createApp(await config(watched), lifecyclePool({}));
+
+    try {
+      const response = await request(app.getHttpServer())
+        .get('/repositories/BeanieGenie')
+        .expect(200);
+
+      expect(response.text).toContain('aria-label="Repository sections"');
+      expect(response.text).toContain('href="/repositories/BeanieGenie?tab=requirements"');
+      expect(response.text).toContain('href="/repositories/BeanieGenie?tab=tasks"');
+      expect(response.text).toContain('href="/repositories/BeanieGenie?tab=merged"');
+      expect(response.text).toContain('href="/repositories/BeanieGenie?tab=released"');
+      expect(response.text).toMatch(
+        /class="tab tab--active"\s+href="\/repositories\/BeanieGenie"\s+aria-current="page"/,
+      );
+      const tabs = response.text.match(/<nav class="tabs"[\s\S]*?<\/nav>/)?.[0] ?? '';
+      expect(tabs.indexOf('?tab=requirements')).toBeLessThan(tabs.indexOf('?tab=tasks'));
+      expect(tabs.indexOf('?tab=tasks')).toBeLessThan(tabs.indexOf('>Implementation</a>'));
+      expect(tabs.indexOf('>Implementation</a>')).toBeLessThan(tabs.indexOf('?tab=merged'));
+      expect(tabs.indexOf('?tab=merged')).toBeLessThan(tabs.indexOf('?tab=released'));
+      expect(response.text).toContain('No task implementations yet');
+    } finally {
+      await app.close();
+    }
+  });
+
+  const placeholders = {
+    requirements: 'No requirements yet',
+    tasks: 'No tasks yet',
+    merged: 'No merged work yet',
+    released: 'No released work yet',
+  } as const;
+
+  it.each(Object.keys(placeholders) as (keyof typeof placeholders)[])(
+    'renders the %s placeholder without reading implementation rows',
+    async (tab) => {
+      const pool = lifecyclePool({});
+      const app = await createApp(await config(watched), pool);
+
+      try {
+        const response = await request(app.getHttpServer())
+          .get(`/repositories/BeanieGenie?tab=${tab}`)
+          .expect(200);
+
+        expect(response.text).toMatch(
+          new RegExp(
+            `class="tab tab--active"\\s+href="/repositories/BeanieGenie\\?tab=${tab}"\\s+aria-current="page"`,
+          ),
+        );
+        expect(response.text).toContain(placeholders[tab]);
+        expect(response.text).not.toContain('No task implementations yet');
+        expect(pool.calls).toHaveLength(1);
+        expect(pool.calls[0]?.text).toContain('GROUP BY repository, status');
+      } finally {
+        await app.close();
+      }
+    },
+  );
+
+  it('falls back to the Implementation tab for an unknown tab value', async () => {
+    const app = await createApp(await config(watched), lifecyclePool({}));
+
+    try {
+      const response = await request(app.getHttpServer())
+        .get('/repositories/BeanieGenie?tab=unknown')
+        .expect(200);
+
+      expect(response.text).toContain('No task implementations yet');
+      expect(response.text).toMatch(
+        /class="tab tab--active"\s+href="\/repositories\/BeanieGenie"\s+aria-current="page"/,
+      );
     } finally {
       await app.close();
     }

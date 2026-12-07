@@ -1,4 +1,6 @@
 import {
+  cycleProgress,
+  MAX_HAND_OFF_ROUNDS,
   presentImplementation,
   relativeTime,
   statusLabel,
@@ -96,5 +98,100 @@ describe('lifecycle status presentation', () => {
       presentImplementation({ ...base, status: 'ready_for_review', failureReason: 'broke' }, now)
         .failureReason,
     ).toBeNull();
+  });
+});
+
+describe('cycle progress', () => {
+  it('uses one catalog for every known status', () => {
+    const expected: Record<string, { label: string; tone: string }> = {
+      implementation_started: { label: 'Implementation started', tone: 'active' },
+      awaiting_refiner: { label: 'Awaiting refiner', tone: 'active' },
+      awaiting_user: { label: 'Awaiting user', tone: 'attention' },
+      refiner_answer_recorded: { label: 'Refiner answer recorded', tone: 'active' },
+      implementation_resumed: { label: 'Implementation resumed', tone: 'active' },
+      ready_for_review: { label: 'Ready for review', tone: 'complete' },
+      terminal_failure: { label: 'Terminal failure', tone: 'attention' },
+    };
+
+    for (const [status, meta] of Object.entries(expected)) {
+      expect(statusLabel(status)).toBe(meta.label);
+      expect(statusTone(status)).toBe(meta.tone);
+    }
+  });
+
+  it('shows implementation_started at the first stage with later stages upcoming', () => {
+    const progress = cycleProgress('implementation_started', 0);
+
+    expect(progress.known).toBe(true);
+    expect(progress.failed).toBe(false);
+    expect(progress.handOff).toBeNull();
+    expect(progress.stages.map((stage) => [stage.key, stage.state])).toEqual([
+      ['implementation', 'current'],
+      ['refiner', 'upcoming'],
+      ['review', 'upcoming'],
+    ]);
+  });
+
+  it('shows refiner work at the hand-off stage against the 3-round bound', () => {
+    for (const status of ['awaiting_refiner', 'refiner_answer_recorded', 'implementation_resumed']) {
+      const progress = cycleProgress(status, 2);
+
+      expect(progress.stages.map((stage) => stage.state)).toEqual([
+        'complete',
+        'current',
+        'upcoming',
+      ]);
+      expect(progress.handOff).toEqual({ round: 2, bound: MAX_HAND_OFF_ROUNDS });
+      expect(progress.detail).toEqual(expect.any(String));
+    }
+  });
+
+  it('marks every stage complete for ready_for_review', () => {
+    const progress = cycleProgress('ready_for_review', 2);
+
+    expect(progress.known).toBe(true);
+    expect(progress.stages.every((stage) => stage.state === 'complete')).toBe(true);
+    expect(progress.detail).toContain('ready for review');
+  });
+
+  it('states the pending human decision for awaiting_user', () => {
+    const withinBound = cycleProgress('awaiting_user', 1);
+    expect(withinBound.detail).toContain('A human decision is pending');
+    expect(withinBound.detail).toContain('refiner could not answer');
+    expect(withinBound.handOff).toEqual({ round: 1, bound: MAX_HAND_OFF_ROUNDS });
+
+    const spendBound = cycleProgress('awaiting_user', MAX_HAND_OFF_ROUNDS);
+    expect(spendBound.detail).toContain('hand-off bound is spent');
+    expect(spendBound.handOff).toEqual({ round: 3, bound: MAX_HAND_OFF_ROUNDS });
+  });
+
+  it('treats terminal_failure as a failed state without stage progress', () => {
+    const progress = cycleProgress('terminal_failure', 2);
+
+    expect(progress).toMatchObject({ known: true, failed: true, stages: [] });
+    expect(progress.detail).toContain('non-retryable failure');
+  });
+
+  it('treats an unknown status as an explicit unknown state', () => {
+    const progress = cycleProgress('brand_new_state', 5);
+
+    expect(progress).toMatchObject({ known: false, failed: false, stages: [], handOff: null });
+    expect(progress.detail).toContain('not known');
+  });
+
+  it('includes progress in the presented implementation', () => {
+    const view = presentImplementation({
+      taskId: 'TASK-1',
+      implementBranch: 'implement/a-abc',
+      status: 'awaiting_refiner',
+      mrNumber: 4,
+      mrUrl: 'http://forgejo.test/root/BeanieGenie/pulls/4',
+      handOffRound: 1,
+      updatedAt: new Date(),
+      failureReason: null,
+    });
+
+    expect(view.progress.stages.find((stage) => stage.state === 'current')?.key).toBe('refiner');
+    expect(view.progress.handOff).toEqual({ round: 1, bound: MAX_HAND_OFF_ROUNDS });
   });
 });

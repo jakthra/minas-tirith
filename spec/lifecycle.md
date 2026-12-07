@@ -1,11 +1,12 @@
 # Lifecycle state machine
 
-The durable answer to "which task commit started this, which work commit is
-current, is a refiner answer pending, is this ready for review?" One
-versioned `lifecycle.State` row per task implementation lives in Postgres.
-The merge request and its branch stay the work artifact; nothing parses
-their prose for state, and the database row is written only by the agents'
-activities.
+The durable state of the **implement** process (see
+[ontology.md](ontology.md)): the answer to "which task commit started this,
+which work commit is current, is a refiner answer pending, is this ready for
+review?" One versioned `lifecycle.State` row per task implementation lives in
+Postgres. The merge request and its branch stay the work artifact; nothing
+parses their prose for state, and the database row is written only by the
+agents' activities.
 
 - **Model**: `src/internal/worker/lifecycle` (`state.go`, `machine.go`,
   `transition.go`) — pure and provider-independent; the store depends on

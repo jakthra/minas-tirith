@@ -3,9 +3,31 @@
   <header class="page-head">
     <p class="crumb"><a href="/">Watched repositories</a></p>
     <h1><%= project %></h1>
-    <p class="lead">Task implementations in this repository, from the lifecycle work state.</p>
+    <% if (activeTab === 'implementation') { %>
+      <p class="lead">Task implementations in this repository, from the lifecycle work state.</p>
+    <% } else if (activeTab === 'requirements') { %>
+      <p class="lead">Committed stories (requirements) in this repository.</p>
+    <% } else if (activeTab === 'tasks') { %>
+      <p class="lead">Refined tasks in this repository.</p>
+    <% } else if (activeTab === 'merged') { %>
+      <p class="lead">Merged implementations for this repository.</p>
+    <% } else { %>
+      <p class="lead">Released implementations for this repository.</p>
+    <% } %>
   </header>
 
+  <nav class="tabs" aria-label="Repository sections">
+    <% tabs.forEach((tab) => { %>
+      <% const current = tab.key === activeTab; %>
+      <a
+        class="tab<%= current ? ' tab--active' : '' %>"
+        href="<%= tab.href %>"
+        <%- current ? 'aria-current="page"' : '' %>
+      ><%= tab.label %></a>
+    <% }) %>
+  </nav>
+
+  <% if (activeTab === 'implementation') { %>
   <% if (status === 'ok') { %>
     <% if (summary.total === 0) { %>
       <div class="state">
@@ -41,6 +63,38 @@
             <div class="impl__head">
               <span class="impl__task"><%= implementation.taskId %></span>
               <span class="pill pill--<%= implementation.tone %>"><%= implementation.statusLabel %></span>
+            </div>
+            <div class="impl__progress">
+              <% if (implementation.progress.failed) { %>
+                <p class="impl__progress-state impl__progress-state--failed">Cycle failed</p>
+              <% } else if (!implementation.progress.known) { %>
+                <p class="impl__progress-state impl__progress-state--unknown">
+                  Unknown lifecycle state — progress cannot be shown for it.
+                </p>
+              <% } else { %>
+                <ol class="progress" aria-label="Implementation progress">
+                  <% implementation.progress.stages.forEach((stage) => { %>
+                    <li
+                      class="progress__stage progress__stage--<%= stage.state %>"
+                      <%- stage.state === 'current' ? 'aria-current="step"' : '' %>
+                    >
+                      <span class="progress__marker" aria-hidden="true"></span>
+                      <span class="progress__label"><%= stage.label %></span>
+                    </li>
+                  <% }) %>
+                </ol>
+              <% } %>
+              <% if (implementation.progress.detail) { %>
+                <p class="impl__next"><%= implementation.progress.detail %></p>
+              <% } %>
+              <% if (implementation.progress.handOff) { %>
+                <p class="impl__handoff">
+                  Hand-off round
+                  <span class="num"><%= implementation.progress.handOff.round %></span>
+                  of
+                  <span class="num"><%= implementation.progress.handOff.bound %></span>
+                </p>
+              <% } %>
             </div>
             <dl class="impl__meta">
               <div class="impl__field">
@@ -100,6 +154,23 @@
         Fix the watched-repositories config, then
         <a href="<%= href %>">reload this page</a>.
       </p>
+    </div>
+  <% } %>
+  <% } else { %>
+    <div class="state">
+      <% if (activeTab === 'requirements') { %>
+        <h2>No requirements yet</h2>
+        <p>Committed stories (requirements) for this repository will appear here once they exist.</p>
+      <% } else if (activeTab === 'tasks') { %>
+        <h2>No tasks yet</h2>
+        <p>Refined tasks for this repository will appear here once they exist.</p>
+      <% } else if (activeTab === 'merged') { %>
+        <h2>No merged work yet</h2>
+        <p>Merged implementations for this repository will appear here once they exist.</p>
+      <% } else { %>
+        <h2>No released work yet</h2>
+        <p>Released implementations for this repository will appear here once they exist.</p>
+      <% } %>
     </div>
   <% } %>
 </main>

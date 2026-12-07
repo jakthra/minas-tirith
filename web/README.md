@@ -63,10 +63,18 @@ unavailable. The web app never fails a page because Postgres is down.
 
 The sidebar lists every watched repository with an at-a-glance badge (work
 that needs attention, active work, ready, or idle) and links to
-`/repositories/<project>`. That page lists the repository's task
-implementations, newest activity first, with status, branch, merge request,
-hand-off round, last update, and a failure reason when the cycle failed. An
-unwatched project is a not-found page; its lifecycle rows are never shown.
+`/repositories/<project>`. That page is split into Requirements, Tasks,
+Implementation, Merged, and Released tabs. The Implementation tab is the
+populated one: it lists the repository's task implementations, newest
+activity first, with status, branch, merge request, hand-off round, last
+update, and a failure reason when the cycle failed. The other tabs render
+explicit empty states until their backing data is wired. An unwatched project
+is a not-found page; its lifecycle rows are never shown.
+
+The tabs follow the project vocabulary in
+[../spec/ontology.md](../spec/ontology.md): requirements are the committed
+stories, refinement turns them into tasks, implementation turns a task into a
+merge request, and merged and released are downstream outcomes.
 
 ## Test
 

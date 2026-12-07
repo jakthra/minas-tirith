@@ -5,6 +5,12 @@ listener detects pushes and merge-request comments on watched Forgejo
 repositories and starts agent workflows on Temporal; a pure Temporal worker
 executes them.
 
+Work follows one vocabulary (see [ontology.md](ontology.md)): a human commits
+a **story** (the requirement), the **refine** process turns it into **tasks**,
+the **implement** process turns a task into an **implementation** merge
+request, and merging and releasing carry that work downstream. Design is not
+modeled yet.
+
 ## Components
 
 | Component | Entry | Responsibility |
