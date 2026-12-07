@@ -6,7 +6,28 @@ import { join } from 'node:path';
 import request from 'supertest';
 import { AppModule } from '../app.module.js';
 import { configureApp } from '../app.setup.js';
+import { LIFECYCLE_POOL } from '../lifecycle/lifecycle-pool.js';
 import { WATCHED_CONFIG_PATH } from '../config.js';
+
+interface FakePool {
+  query(text: string, values?: unknown[]): Promise<{ rows: unknown[] }>;
+  calls: { text: string; values?: unknown[] }[];
+}
+
+/** Answers the lifecycle aggregate read; an error makes the database down. */
+function lifecyclePool(input: { summaries?: unknown[]; error?: Error }): FakePool {
+  const calls: FakePool['calls'] = [];
+  return {
+    calls,
+    async query(text: string, values?: unknown[]) {
+      calls.push({ text, values });
+      if (input.error) {
+        throw input.error;
+      }
+      return { rows: input.summaries ?? [] };
+    },
+  };
+}
 
 describe('Watched repositories page', () => {
   let directory: string;
@@ -30,10 +51,15 @@ describe('Watched repositories page', () => {
     return path;
   }
 
-  async function createApp(configPath: string): Promise<NestExpressApplication> {
+  async function createApp(
+    configPath: string,
+    pool: FakePool = lifecyclePool({}),
+  ): Promise<NestExpressApplication> {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(WATCHED_CONFIG_PATH)
       .useValue(configPath)
+      .overrideProvider(LIFECYCLE_POOL)
+      .useValue(pool)
       .compile();
     const app = moduleRef.createNestApplication<NestExpressApplication>();
     configureApp(app);
@@ -59,9 +85,71 @@ describe('Watched repositories page', () => {
       expect(response.text).toContain('aria-label="Main navigation"');
       expect(response.text).toContain('BeanieGenie');
       expect(response.text).toContain('Garden');
+      expect(response.text).toContain('href="/repositories/BeanieGenie"');
+      expect(response.text).toContain('href="/repositories/Garden"');
       expect(response.text).not.toContain('beanie-secret');
       expect(response.text).not.toContain('beanie-token');
       expect(response.text).not.toContain('garden-secret');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('shows each repository aggregate and last activity in the watched list', async () => {
+    const path = await config(`repos:
+  - project: BeanieGenie
+    secret: beanie-secret
+`);
+    const pool = lifecyclePool({
+      summaries: [
+        {
+          repository: 'root/BeanieGenie',
+          status: 'implementation_started',
+          count: 2,
+          last_updated_at: new Date(Date.now() - 2 * 60 * 60 * 1000),
+        },
+        {
+          repository: 'root/BeanieGenie',
+          status: 'awaiting_user',
+          count: 1,
+          last_updated_at: new Date(Date.now() - 2 * 60 * 60 * 1000),
+        },
+      ],
+    });
+    const app = await createApp(path, pool);
+
+    try {
+      const response = await request(app.getHttpServer()).get('/').expect(200);
+
+      expect(response.text).toContain('pill--active');
+      expect(response.text).toContain('pill--attention');
+      expect(response.text).toContain('2 hours ago');
+      expect(response.text).toContain('nav-link__badge--attention');
+      expect(response.text).toContain('1 needs attention');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('still lists every watched repository with a neutral badge when Postgres is down', async () => {
+    const path = await config(`repos:
+  - project: BeanieGenie
+    secret: beanie-secret
+  - project: Garden
+    secret: garden-secret
+`);
+    const app = await createApp(path, lifecyclePool({ error: new Error('connect ECONNREFUSED') }));
+
+    try {
+      const response = await request(app.getHttpServer()).get('/').expect(200);
+
+      expect(response.text).toContain('Work state unavailable');
+      expect(response.text).toContain('BeanieGenie');
+      expect(response.text).toContain('Garden');
+      expect(response.text).toContain('href="/repositories/BeanieGenie"');
+      expect(response.text).toContain('state unavailable');
+      expect(response.text).toContain('nav-link__badge--unknown');
+      expect(response.text).not.toContain('ECONNREFUSED');
     } finally {
       await app.close();
     }

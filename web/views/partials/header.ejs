@@ -32,5 +32,28 @@
             >Watched repositories</a>
           </li>
         </ul>
+        <% if (nav.repositories.length > 0) { %>
+          <div class="nav-group">
+            <p class="nav-group__label">Repositories</p>
+            <ul class="nav-list">
+              <% nav.repositories.forEach((repository) => { %>
+                <% const current = activeRepository === repository.project; %>
+                <li>
+                  <a
+                    href="<%= repository.href %>"
+                    class="nav-link nav-link--repository <%= current ? 'active' : '' %>"
+                    <%- current ? 'aria-current="page"' : '' %>
+                  >
+                    <span class="nav-link__name"><%= repository.project %></span>
+                    <span class="nav-link__badge nav-link__badge--<%= repository.badge.tone %>"><%= repository.badge.label %></span>
+                  </a>
+                </li>
+              <% }) %>
+            </ul>
+          </div>
+        <% } %>
+        <% if (nav.repositories.length > 0 && !nav.workStateAvailable) { %>
+          <p class="nav-note">Work state unavailable</p>
+        <% } %>
       </nav>
       <div class="page">

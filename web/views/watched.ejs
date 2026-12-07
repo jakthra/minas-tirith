@@ -1,11 +1,23 @@
-<%- include('partials/header', { title: 'Watched repositories', active: 'watched' }) %>
+<%- include('partials/header', { title: 'Watched repositories', active: 'watched', nav: nav, activeRepository: null }) %>
 <main class="content">
   <header class="page-head">
     <h1>Watched repositories</h1>
-    <p class="lead">Every project the listener accepts webhooks for. Read-only for now.</p>
+    <p class="lead">Every project the listener accepts webhooks for, with the agents' work state.</p>
   </header>
 
   <% if (status === 'ok') { %>
+    <% if (!workStateAvailable) { %>
+      <div class="state state--warning">
+        <h2>Work state unavailable</h2>
+        <p><%= workStateMessage %></p>
+        <p>
+          The watched repositories still render. Start the dev database with
+          <code>just postgres-up</code> or check <code>POSTGRES_DSN</code>, then
+          <a href="/">reload this page</a>.
+        </p>
+      </div>
+    <% } %>
+
     <p class="tally">
       <span class="tally__count"><%= repositories.length %></span>
       watched <%= repositories.length === 1 ? 'repository' : 'repositories' %>
@@ -13,8 +25,27 @@
     <section class="register" aria-label="Watched repositories">
       <ul class="register__list">
         <% repositories.forEach((repository) => { %>
-          <li class="register__row">
-            <span class="register__name"><%= repository.project %></span>
+          <li>
+            <a class="register__row" href="<%= repository.href %>">
+              <span class="register__name"><%= repository.project %></span>
+              <span class="register__state">
+                <% if (!workStateAvailable) { %>
+                  <span class="pill pill--unknown">state unavailable</span>
+                <% } else if (repository.total === 0) { %>
+                  <span class="register__time">No work yet</span>
+                <% } else { %>
+                  <% repository.statusCounts.forEach((entry) => { %>
+                    <span class="pill pill--<%= entry.tone %>">
+                      <span class="pill__count"><%= entry.count %></span>
+                      <%= entry.label %>
+                    </span>
+                  <% }) %>
+                  <% if (repository.lastUpdatedLabel) { %>
+                    <span class="register__time"><%= repository.lastUpdatedLabel %></span>
+                  <% } %>
+                <% } %>
+              </span>
+            </a>
           </li>
         <% }) %>
       </ul>

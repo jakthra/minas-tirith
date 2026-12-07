@@ -43,6 +43,31 @@ out of the data model and are never rendered; the page is read-only.
 An empty config shows an empty state, and a missing or unparsable config shows
 an error state instead of crashing the page.
 
+## Lifecycle work state
+
+The UI also reads the agents' lifecycle state — the `implementations` table
+the worker owns (`src/internal/worker/lifecycle`) — from the same Postgres
+database. It is read-only: the web app selects display-safe columns, never
+writes, and never runs migrations.
+
+Set `POSTGRES_DSN` to point at that database. When it is unset, the app uses
+the development database that `just postgres-up` starts:
+
+```sh
+POSTGRES_DSN='postgres://minas:minas@localhost:5432/minas_tirith?sslmode=disable' npm run start
+```
+
+When the database is unreachable, every page still renders: watched
+repositories come from the config, and their work state shows as
+unavailable. The web app never fails a page because Postgres is down.
+
+The sidebar lists every watched repository with an at-a-glance badge (work
+that needs attention, active work, ready, or idle) and links to
+`/repositories/<project>`. That page lists the repository's task
+implementations, newest activity first, with status, branch, merge request,
+hand-off round, last update, and a failure reason when the cycle failed. An
+unwatched project is a not-found page; its lifecycle rows are never shown.
+
 ## Test
 
 ```sh

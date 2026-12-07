@@ -15,7 +15,8 @@ test-web:
     npm test
 
 # Run the operator web UI on http://localhost:3001 (reads src/watched.yaml
-# unless WATCHED_CONFIG points elsewhere).
+# unless WATCHED_CONFIG points elsewhere; reads lifecycle state at
+# POSTGRES_DSN, defaulting to the dev database `just postgres-up` starts).
 [working-directory('web')]
 run-web:
     npm run start

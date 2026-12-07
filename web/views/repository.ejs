@@ -1,0 +1,106 @@
+<%- include('partials/header', { title: project, active: active, nav: nav, activeRepository: activeRepository }) %>
+<main class="content">
+  <header class="page-head">
+    <p class="crumb"><a href="/">Watched repositories</a></p>
+    <h1><%= project %></h1>
+    <p class="lead">Task implementations in this repository, from the lifecycle work state.</p>
+  </header>
+
+  <% if (status === 'ok') { %>
+    <% if (summary.total === 0) { %>
+      <div class="state">
+        <h2>No task implementations yet</h2>
+        <p>
+          The agents have not started any task implementation in this repository.
+          Push a change to a backlog task to create the first one.
+        </p>
+      </div>
+    <% } else { %>
+      <p class="tally">
+        <span class="tally__count"><%= summary.total %></span>
+        <%= summary.total === 1 ? 'implementation' : 'implementations' %>
+        <% if (summary.lastUpdatedLabel) { %>
+          <span class="tally__aside">last update <%= summary.lastUpdatedLabel %></span>
+        <% } %>
+      </p>
+
+      <section class="summary" aria-label="Implementations by status">
+        <ul class="pill-row">
+          <% statusCounts.forEach((entry) => { %>
+            <li class="pill pill--<%= entry.tone %>">
+              <span class="pill__count"><%= entry.count %></span>
+              <%= entry.label %>
+            </li>
+          <% }) %>
+        </ul>
+      </section>
+
+      <ol class="impls">
+        <% implementations.forEach((implementation) => { %>
+          <li class="impl">
+            <div class="impl__head">
+              <span class="impl__task"><%= implementation.taskId %></span>
+              <span class="pill pill--<%= implementation.tone %>"><%= implementation.statusLabel %></span>
+            </div>
+            <dl class="impl__meta">
+              <div class="impl__field">
+                <dt>Branch</dt>
+                <dd><code><%= implementation.implementBranch %></code></dd>
+              </div>
+              <div class="impl__field">
+                <dt>Merge request</dt>
+                <dd>
+                  <% if (implementation.mrUrl) { %>
+                    <a href="<%= implementation.mrUrl %>"><%= implementation.mrNumber ? '#' + implementation.mrNumber : 'Open merge request' %></a>
+                  <% } else { %>
+                    <span class="muted">Not opened yet</span>
+                  <% } %>
+                </dd>
+              </div>
+              <div class="impl__field">
+                <dt>Hand-off round</dt>
+                <dd class="num"><%= implementation.handOffRound %></dd>
+              </div>
+              <div class="impl__field">
+                <dt>Last update</dt>
+                <dd><time datetime="<%= implementation.updatedAt.toISOString() %>"><%= implementation.updatedLabel %></time></dd>
+              </div>
+            </dl>
+            <% if (implementation.failureReason) { %>
+              <p class="impl__failure"><span>Failure</span> <%= implementation.failureReason %></p>
+            <% } %>
+          </li>
+        <% }) %>
+      </ol>
+    <% } %>
+  <% } else if (status === 'unavailable') { %>
+    <div class="state state--warning">
+      <h2>Work state unavailable</h2>
+      <p><%= message %></p>
+      <p>
+        The watched repository list still renders. Start the dev database with
+        <code>just postgres-up</code> or check <code>POSTGRES_DSN</code>, then
+        <a href="<%= href %>">reload this page</a>.
+      </p>
+    </div>
+  <% } else if (status === 'not-found') { %>
+    <div class="state state--warning">
+      <h2>Repository not watched</h2>
+      <p>
+        <strong><%= project %></strong> is not in the watched-repositories config,
+        so the listener does not accept webhooks for it and its work state is not shown.
+      </p>
+      <p><a href="/">Back to watched repositories</a></p>
+    </div>
+  <% } else { %>
+    <div class="state state--error">
+      <h2>Could not load watched repositories</h2>
+      <p><%= message %></p>
+      <p>
+        Fix the watched-repositories config, then
+        <a href="<%= href %>">reload this page</a>.
+      </p>
+    </div>
+  <% } %>
+</main>
+<%- include('partials/footer') %>
