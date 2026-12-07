@@ -1,0 +1,54 @@
+# System
+
+Minas Tirith connects repository activity to autonomous agents: a webhook
+listener detects pushes and merge-request comments on watched Forgejo
+repositories and starts agent workflows on Temporal; a pure Temporal worker
+executes them.
+
+## Components
+
+| Component | Entry | Responsibility |
+| --- | --- | --- |
+| Listener | `cmd/listener` | Receives signed webhooks (`POST /v1/{project}/webhooks/{provider}`), verifies per-project secrets, drops duplicates, starts workflows on Temporal. |
+| Worker | `cmd/worker` | Polls per-agent task queues, executes workflows and activities. Opens no inbound port; the listener starts every workflow. |
+| Installer | `cmd/install` | Interactive onboarding: creates the repo webhook (generated secret), writes the watched-repos config. Webhook first, config second — a failed webhook leaves no config entry. |
+| Web UI | `web/` | Read-only operator page listing watched repositories; never renders secrets or tokens. |
+
+## External systems
+
+| System | Interaction |
+| --- | --- |
+| Forgejo | Inbound: HMAC-SHA256-signed webhook deliveries (push, issue/PR comments, PR reviews). Outbound: Gitea-compatible REST API — files, branches, commits, merge requests, comments, webhooks. |
+| Temporal | Durable execution. The listener starts workflows; the worker polls per-template task queues. |
+| LLM | OpenAI-compatible chat completions (Mistral by default); agent reasoning only. |
+| Postgres | The lifecycle state store owned by `internal/worker/lifecycle`. |
+
+## Event flow
+
+```text
+push / MR comment (Forgejo)
+  └─► listener: verify HMAC (per-project secret) → dedupe (stable
+        Event.DedupeKey, 24h window, in-memory)
+        └─► classify changed backlog files: task vs user story
+              └─► start workflow on Temporal — ID derived from the event
+                   identity, "allow duplicate failed only": the same
+                   event starts one execution; a failed one may re-run
+                    └─► worker: activities call provider / LLM / Postgres,
+                         commit to refine/* or implement/* branches,
+                         open and discuss merge requests
+```
+
+## Invariants
+
+- Events are provider-agnostic; payload formats never leak past the adapter.
+- Provider, LLM, and database calls happen in activities only; workflow
+  bodies stay deterministic.
+- Webhook responses: unknown project/provider → 404, bad signature → 401,
+  uninteresting events → 200 (no provider redelivery).
+- Watched repos, per-repo secrets, and tokens are declarative config
+  (`watched.yaml`); there is no shared fallback secret.
+- Configuration precedence: flag > env > `.env` > default; both binaries
+  shut down gracefully on SIGTERM/SIGINT.
+
+See [agents.md](agents.md) for agent behavior and [lifecycle.md](lifecycle.md)
+for the lifecycle state machine.
