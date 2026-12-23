@@ -76,7 +76,7 @@ const (
 // ticketFile renders one ticket file the way CommitTicket commits them,
 // so updates validate against realistic content.
 func ticketFile(id int, title, body string) string {
-	return renderTicketFile(id, Ticket{Title: title, Description: body}, "2026-10-01 10:00")
+	return renderTicketFile(id, Ticket{Title: title, Description: body}, "", "2026-10-01 10:00")
 }
 
 // seedRefinement arranges the refinement scenario on the fake provider.
@@ -1398,6 +1398,28 @@ func TestUpdatedTicketContent(t *testing.T) {
 	if _, err := updatedTicketContent(original, renamed, "now"); err == nil ||
 		!strings.Contains(err.Error(), "changed the id") {
 		t.Errorf("error = %v, want changed id", err)
+	}
+
+	// A refined ticket carries its story link. A rewrite that drops it
+	// keeps it: the original parent_task_id is restored.
+	withStory := strings.Replace(original, "id: TASK-002\n", "id: TASK-002\nparent_task_id: TASK-001\n", 1)
+	content, err = updatedTicketContent(withStory, updated, "2026-11-02 09:00")
+	if err != nil {
+		t.Fatalf("updatedTicketContent dropping the story link: %v", err)
+	}
+	if !strings.Contains(content, "parent_task_id: TASK-001") {
+		t.Errorf("content lost the story link:\n%s", content)
+	}
+	// A rewrite that points the ticket at another story is rejected.
+	changedParent := strings.Replace(updated, "id: TASK-002\n", "id: TASK-002\nparent_task_id: TASK-999\n", 1)
+	if _, err := updatedTicketContent(withStory, changedParent, "now"); err == nil ||
+		!strings.Contains(err.Error(), "changed the parent_task_id") {
+		t.Errorf("error = %v, want changed parent_task_id", err)
+	}
+	// A ticket without a story link cannot gain one from a rewrite.
+	if _, err := updatedTicketContent(original, withStory, "now"); err == nil ||
+		!strings.Contains(err.Error(), "changed the parent_task_id") {
+		t.Errorf("error = %v, want a rejected added parent_task_id", err)
 	}
 
 	// The model sometimes copies the prompt's "### <path>" listing heading

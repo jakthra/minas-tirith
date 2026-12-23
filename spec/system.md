@@ -17,8 +17,8 @@ modeled yet.
 | --- | --- | --- |
 | Listener | `cmd/listener` | Receives signed webhooks (`POST /v1/{project}/webhooks/{provider}`), verifies per-project secrets, drops duplicates, starts workflows on Temporal. |
 | Worker | `cmd/worker` | Polls per-agent task queues, executes workflows and activities. Opens no inbound port; the listener starts every workflow. |
-| Installer | `cmd/install` | Interactive onboarding: creates the repo webhook (generated secret), writes the watched-repos config. Webhook first, config second — a failed webhook leaves no config entry. |
-| Web UI | `web/` | Read-only operator page listing watched repositories; never renders secrets or tokens. |
+| Installer | `cmd/install`, `cmd/onboard` | Onboarding: creates the repo webhook (generated secret), writes the watched-repos config. `cmd/install` is interactive; `cmd/onboard` takes one JSON request over stdin for the Web UI. Both reuse `internal/installer`; webhook first, config second — a failed webhook leaves no config entry. |
+| Web UI | `web/` | Operator page: lists watched repositories and adds them through the bundled non-interactive onboarding helper; never renders secrets or tokens. |
 
 ## External systems
 

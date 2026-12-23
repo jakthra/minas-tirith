@@ -84,6 +84,56 @@ export function statusTone(status: string): LifecycleTone {
   return STATUS_DEFINITIONS[status]?.tone ?? 'unknown';
 }
 
+/**
+ * The five states a task shows on the repository page, from left to
+ * right along the pipeline. The lifecycle statuses fold into the first
+ * two; merged and released come from the provider, never from the
+ * lifecycle store.
+ */
+export type TaskState = 'not-started' | 'implementing' | 'implemented' | 'merged' | 'released';
+
+/** The one name each task state carries in the UI and the docs. */
+export const TASK_STATE_LABELS: Record<TaskState, string> = {
+  'not-started': 'Not started',
+  implementing: 'Implementing',
+  implemented: 'Implemented',
+  merged: 'Merged',
+  released: 'Released',
+};
+
+/** The lifecycle-backed task state of one implementation. */
+export interface TaskStateMapping {
+  /** Implementing while the agent works, implemented when its MR is ready. */
+  state: Extract<TaskState, 'implementing' | 'implemented'>;
+  /** True when the lifecycle status is one this UI does not know. */
+  unknown: boolean;
+}
+
+/**
+ * The lifecycle status → task state table. Every lifecycle status the
+ * worker can record is listed; a status this table does not know yet
+ * shows as implementing with an unknown detail rather than disappearing
+ * from the page.
+ */
+const TASK_STATE_BY_STATUS: Record<string, TaskStateMapping['state']> = {
+  implementation_started: 'implementing',
+  awaiting_refiner: 'implementing',
+  awaiting_user: 'implementing',
+  refiner_answer_recorded: 'implementing',
+  implementation_resumed: 'implementing',
+  terminal_failure: 'implementing',
+  ready_for_review: 'implemented',
+};
+
+/** Maps one lifecycle status onto the task state the page shows. */
+export function taskStateForStatus(status: string): TaskStateMapping {
+  const state = TASK_STATE_BY_STATUS[status];
+  if (state === undefined) {
+    return { state: 'implementing', unknown: true };
+  }
+  return { state, unknown: false };
+}
+
 /** The visual grouping of a repository from its per-status counts. */
 export function summaryTone(counts: Record<string, number>): LifecycleTone {
   const statuses = presentStatuses(counts);
@@ -145,8 +195,7 @@ export interface LifecycleBadge {
   label: string;
 }
 
-/** Builds the sidebar/list badge from a repository's status counts. */
-export function summaryBadge(counts: Record<string, number>): LifecycleBadge {
+/** Builds the sidebar/list badge from a repository's status counts. */export function summaryBadge(counts: Record<string, number>): LifecycleBadge {
   const tone = summaryTone(counts);
   const attention = countOfTone(counts, 'attention');
   const active = countOfTone(counts, 'active');
@@ -158,7 +207,7 @@ export function summaryBadge(counts: Record<string, number>): LifecycleBadge {
     case 'active':
       return { tone, label: `${active} active` };
     case 'complete':
-      return { tone, label: `${complete} ready` };
+      return { tone, label: `${complete} implemented` };
     case 'idle':
       return { tone, label: 'idle' };
     default:

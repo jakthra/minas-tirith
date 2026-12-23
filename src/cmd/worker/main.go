@@ -106,6 +106,12 @@ func run(cfg *config.WorkerConfig) error {
 	}
 	defer runner.Stop()
 
+	// Service liveness: the worker opens no inbound port, so it records a
+	// heartbeat the operator web UI can read. Start after the Temporal
+	// workers are running, and stop it before the pool closes.
+	stopHeartbeat := lifecycle.StartHeartbeat(ctx, pool, lifecycle.WorkerService, lifecycle.HeartbeatInterval)
+	defer stopHeartbeat()
+
 	slog.Info("agent worker running",
 		"temporal", cfg.Temporal.HostPort,
 		"namespace", cfg.Temporal.Namespace,

@@ -6,9 +6,18 @@ export const WATCHED_CONFIG_PATH = Symbol('WATCHED_CONFIG_PATH');
 /** Injection token for the lifecycle Postgres connection string. */
 export const POSTGRES_DSN = Symbol('POSTGRES_DSN');
 
+/** Injection token for the listener base URL webhooks target. */
+export const LISTENER_URL = Symbol('LISTENER_URL');
+
+/** Injection token for the onboarding helper the add flow runs. */
+export const ONBOARD_BIN = Symbol('ONBOARD_BIN');
+
 /** The dev database started by `just postgres-up` (see src/.env.example). */
 export const DEV_POSTGRES_DSN =
   'postgres://minas:minas@localhost:5432/minas_tirith?sslmode=disable';
+
+/** The listener's local development base URL (`just run-listener`). */
+export const DEV_LISTENER_URL = 'http://localhost:9797';
 
 /**
  * Resolves the watched-repositories config file: `WATCHED_CONFIG` when set,
@@ -32,4 +41,26 @@ export function watchedConfigPath(): string {
  */
 export function postgresDsn(): string {
   return process.env.POSTGRES_DSN ?? DEV_POSTGRES_DSN;
+}
+
+/**
+ * Resolves the listener base URL webhook deliveries target:
+ * `INSTALL_LISTENER_URL` when set, otherwise the local listener.
+ */
+export function listenerURL(): string {
+  return process.env.INSTALL_LISTENER_URL ?? DEV_LISTENER_URL;
+}
+
+/**
+ * Resolves the non-interactive onboarding helper: `ONBOARD_BIN` when set,
+ * otherwise the binary `just build-onboard` writes to `web/bin/`.
+ *
+ * The fallback is resolved from this module's location, so it works from
+ * both `web/src/` and the built `web/dist/` output.
+ */
+export function onboardBinPath(): string {
+  return (
+    process.env.ONBOARD_BIN ??
+    join(import.meta.dirname, '..', 'bin', 'minas-tirith-onboard')
+  );
 }

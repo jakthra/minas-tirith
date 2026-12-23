@@ -113,6 +113,16 @@ func TestFileValidation(t *testing.T) {
 			[]string{"repos[1] (BeanieGenie)", "declared more than once"},
 		},
 		{
+			"repository url that is not absolute",
+			"repos:\n  - project: BeanieGenie\n    secret: a\n    url: /root/BeanieGenie\n",
+			[]string{"repos[0] (BeanieGenie)", "repository url", "absolute http(s) URL"},
+		},
+		{
+			"repository url with a non-web scheme",
+			"repos:\n  - project: BeanieGenie\n    secret: a\n    url: javascript:alert(1)\n",
+			[]string{"repos[0] (BeanieGenie)", "repository url", "absolute http(s) URL"},
+		},
+		{
 			"reports every problem in one error",
 			"repos:\n  - secret: s\n  - project: Garden\n",
 			[]string{"repos[0]", "project is required", "repos[1] (Garden)", "webhook secret is required"},
@@ -167,11 +177,40 @@ func TestFileLoadsTokens(t *testing.T) {
 	}
 }
 
+func TestFileLoadsURLs(t *testing.T) {
+	// The repository URL is optional and rides alongside the project,
+	// secret, and token; entries without one load with an empty URL.
+	store := NewFile(writeConfig(t, `repos:
+  - project: BeanieGenie
+    secret: beanie-secret
+    url: https://forgejo.example.com/root/BeanieGenie
+  - project: Garden
+    secret: garden-secret
+`))
+
+	repos, err := store.Repositories()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	want := []Repository{
+		{Project: "BeanieGenie", Secret: "beanie-secret", URL: "https://forgejo.example.com/root/BeanieGenie"},
+		{Project: "Garden", Secret: "garden-secret"},
+	}
+	if len(repos) != len(want) {
+		t.Fatalf("loaded %d repos, want %d: %+v", len(repos), len(want), repos)
+	}
+	for i := range want {
+		if repos[i] != want[i] {
+			t.Errorf("repos[%d] = %+v, want %+v", i, repos[i], want[i])
+		}
+	}
+}
+
 func TestFileAddOrUpdateAddsProject(t *testing.T) {
 	path := writeConfig(t, tokenedRepoYAML)
 	store := NewFile(path)
 
-	if err := store.AddOrUpdate(Repository{Project: "Orchard", Secret: "orchard-secret", Token: "orchard-token"}); err != nil {
+	if err := store.AddOrUpdate(Repository{Project: "Orchard", Secret: "orchard-secret", Token: "orchard-token", URL: "https://forgejo.example.com/root/Orchard"}); err != nil {
 		t.Fatalf("add: %v", err)
 	}
 
@@ -184,7 +223,7 @@ func TestFileAddOrUpdateAddsProject(t *testing.T) {
 	want := []Repository{
 		{Project: "BeanieGenie", Secret: "beanie-secret", Token: "beanie-token"},
 		{Project: "Garden", Secret: "garden-secret"},
-		{Project: "Orchard", Secret: "orchard-secret", Token: "orchard-token"},
+		{Project: "Orchard", Secret: "orchard-secret", Token: "orchard-token", URL: "https://forgejo.example.com/root/Orchard"},
 	}
 	if len(repos) != len(want) {
 		t.Fatalf("loaded %d repos, want %d: %+v", len(repos), len(want), repos)
@@ -200,8 +239,10 @@ func TestFileAddOrUpdateAddsProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !contains(string(data), "token: orchard-token") {
-		t.Errorf("written config %q does not serialize the token", data)
+	for _, want := range []string{"token: orchard-token", "url: https://forgejo.example.com/root/Orchard"} {
+		if !contains(string(data), want) {
+			t.Errorf("written config %q does not serialize %q", data, want)
+		}
 	}
 }
 
@@ -233,9 +274,9 @@ func TestFileAddOrUpdateUpdatesProject(t *testing.T) {
 	}
 }
 
-func TestFileAddOrUpdateOmitsEmptyToken(t *testing.T) {
-	// An entry without a token serializes without the field, so
-	// rewrites do not litter the file with empty tokens.
+func TestFileAddOrUpdateOmitsEmptyOptionalFields(t *testing.T) {
+	// An entry without a token or URL serializes without the fields, so
+	// rewrites do not litter the file with empty values.
 	path := writeConfig(t, multiRepoYAML)
 	store := NewFile(path)
 
@@ -247,8 +288,10 @@ func TestFileAddOrUpdateOmitsEmptyToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if contains(string(data), "token:") {
-		t.Errorf("written config %q serializes an empty token", data)
+	for _, field := range []string{"token:", "url:"} {
+		if contains(string(data), field) {
+			t.Errorf("written config %q serializes an empty %s", data, field)
+		}
 	}
 }
 

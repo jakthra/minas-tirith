@@ -1,85 +1,58 @@
-import { Controller, Get, Param, Query, Render, Res } from '@nestjs/common';
+import { Controller, Get, Param, Render, Res } from '@nestjs/common';
 import type { Response } from 'express';
-import {
-  presentImplementation,
-  statusSummary,
-  relativeTime,
-} from '../lifecycle/lifecycle-status.js';
+import { relativeTime } from '../lifecycle/lifecycle-status.js';
 import { LifecycleStateService } from '../lifecycle/lifecycle-state.service.js';
 import { buildNavigation, repositoryHref } from '../navigation/navigation.js';
+import { ServiceStatusService } from '../services/service-status.service.js';
 import { WatchedConfigService } from '../watched/watched-config.service.js';
-
-/** The sections the per-repository page presents, in display order. */
-const REPOSITORY_TABS = ['requirements', 'tasks', 'implementation', 'merged', 'released'] as const;
-
-type RepositoryTab = (typeof REPOSITORY_TABS)[number];
-
-const TAB_LABELS: Record<RepositoryTab, string> = {
-  requirements: 'Requirements',
-  tasks: 'Tasks',
-  implementation: 'Implementation',
-  merged: 'Merged',
-  released: 'Released',
-};
-
-interface TabLink {
-  key: RepositoryTab;
-  label: string;
-  href: string;
-}
-
-/** Keeps only a known tab; anything else, including absent, is implementation. */
-function normalizeTab(value: string | undefined): RepositoryTab {
-  return REPOSITORY_TABS.includes(value as RepositoryTab)
-    ? (value as RepositoryTab)
-    : 'implementation';
-}
-
-/** Server-rendered links, so tabs work without client JavaScript. */
-function tabLinks(project: string): TabLink[] {
-  const base = repositoryHref(project);
-  return REPOSITORY_TABS.map((key) => ({
-    key,
-    label: TAB_LABELS[key],
-    href: key === 'implementation' ? base : `${base}?tab=${key}`,
-  }));
-}
+import { ProviderBacklogService } from './provider-backlog.service.js';
+import { buildStoryProgress } from './story-progress.js';
 
 /**
- * One watched repository's work state, split into requirements, tasks,
- * implementation, merged, and released tabs.
+ * One watched repository's work, told story by story.
  *
- * Membership is settled by the watched config before any lifecycle read, so
- * a repository the listener does not watch is a not-found state and its rows
- * are never surfaced. Every state renders a page: an empty repository, an
- * unreachable database, and a broken watched config are page states, not
- * server errors. Requirements, tasks, merged, and released are reserved empty
- * tabs; they read the summary needed for the sidebar but never the
- * implementation rows.
+ * Stories are the data points: each section shows a story with the tasks
+ * refined from it, and each task's state along the pipeline — not
+ * started, implementing, implemented, merged, or released. Stories come
+ * from the repository's default branch (with tasks an open refinement
+ * merge request proposes); lifecycle rows supply the implementing and
+ * implemented detail; the provider's merge-request and release state
+ * supplies merged and released. Tasks whose story is missing and
+ * lifecycle rows whose task file is gone get their own groups, so no
+ * work disappears.
+ *
+ * Membership is settled by the watched config before any other read, so
+ * a repository the listener does not watch is a not-found state and its
+ * rows are never surfaced. Every state renders a page: an empty
+ * repository, an unreachable database, a missing repository URL, and a
+ * broken watched config are page states, not server errors. The model is
+ * display-safe; the token and webhook secret never enter it.
  */
 @Controller('repositories')
 export class RepositoryController {
   constructor(
     private readonly watchedConfig: WatchedConfigService,
     private readonly lifecycle: LifecycleStateService,
+    private readonly serviceStatus: ServiceStatusService,
+    private readonly providerBacklog: ProviderBacklogService,
   ) {}
 
   @Get(':project')
   @Render('repository')
   async repository(
     @Param('project') project: string,
-    @Query('tab') tab: string | undefined,
     @Res({ passthrough: true }) response: Response,
   ) {
-    const activeTab = normalizeTab(tab);
-    const watched = await this.watchedConfig.load();
+    const [services, watched] = await Promise.all([
+      this.serviceStatus.snapshot(),
+      this.watchedConfig.load(),
+    ]);
     const page = {
       project,
       href: repositoryHref(project),
       active: 'repository',
       activeRepository: project,
-      tabs: tabLinks(project),
-      activeTab,
+      services,
     };
 
     if (watched.status === 'error') {
@@ -98,21 +71,10 @@ export class RepositoryController {
       return { ...page, nav: buildNavigation([], null), status: 'not-found' };
     }
 
-    if (activeTab !== 'implementation') {
-      const summariesResult = await this.lifecycle.summaries(watchedProjects);
-      return {
-        ...page,
-        nav: buildNavigation(
-          watchedProjects,
-          summariesResult.status === 'ok' ? summariesResult.summaries : null,
-        ),
-        status: 'empty-tab',
-      };
-    }
-
     const now = new Date();
-    const [summariesResult, implementationsResult] = await Promise.all([
+    const [summariesResult, overviewResult, implementationsResult] = await Promise.all([
       this.lifecycle.summaries(watchedProjects),
+      this.providerBacklog.overview(project),
       this.lifecycle.implementations(project),
     ]);
 
@@ -124,8 +86,28 @@ export class RepositoryController {
     if (summariesResult.status === 'unavailable') {
       return { ...page, nav, status: 'unavailable', message: summariesResult.message };
     }
+    if (overviewResult.status === 'not-configured') {
+      return { ...page, nav, status: 'not-configured', message: overviewResult.message };
+    }
+    if (overviewResult.status === 'unavailable') {
+      return { ...page, nav, status: 'unavailable', message: overviewResult.message };
+    }
     if (implementationsResult.status === 'unavailable') {
       return { ...page, nav, status: 'unavailable', message: implementationsResult.message };
+    }
+
+    const implementations = implementationsResult.implementations;
+    const outcomesResult = await this.providerBacklog.outcomes(
+      project,
+      implementations.flatMap((implementation) =>
+        implementation.mrNumber === null ? [] : [implementation.mrNumber],
+      ),
+    );
+    if (outcomesResult.status === 'not-configured') {
+      return { ...page, nav, status: 'not-configured', message: outcomesResult.message };
+    }
+    if (outcomesResult.status === 'unavailable') {
+      return { ...page, nav, status: 'unavailable', message: outcomesResult.message };
     }
 
     const summary = summariesResult.summaries.find((entry) => entry.project === project)!;
@@ -133,14 +115,18 @@ export class RepositoryController {
       ...page,
       nav,
       status: 'ok',
+      branch: overviewResult.overview.branch,
+      progress: buildStoryProgress({
+        stories: overviewResult.overview.stories,
+        tasks: overviewResult.overview.tasks,
+        implementations,
+        outcomes: outcomesResult.outcomes,
+        now,
+      }),
       summary: {
         ...summary,
         lastUpdatedLabel: summary.lastUpdatedAt ? relativeTime(summary.lastUpdatedAt, now) : null,
       },
-      statusCounts: statusSummary(summary.counts),
-      implementations: implementationsResult.implementations.map((implementation) =>
-        presentImplementation(implementation, now),
-      ),
     };
   }
 }

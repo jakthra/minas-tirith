@@ -1,139 +1,118 @@
-<%- include('partials/header', { title: project, active: active, nav: nav, activeRepository: activeRepository }) %>
+<%- include('partials/header', { title: project, active: active, nav: nav, activeRepository: activeRepository, services: services }) %>
 <main class="content">
   <header class="page-head">
     <p class="crumb"><a href="/">Watched repositories</a></p>
     <h1><%= project %></h1>
-    <% if (activeTab === 'implementation') { %>
-      <p class="lead">Task implementations in this repository, from the lifecycle work state.</p>
-    <% } else if (activeTab === 'requirements') { %>
-      <p class="lead">Committed stories (requirements) in this repository.</p>
-    <% } else if (activeTab === 'tasks') { %>
-      <p class="lead">Refined tasks in this repository.</p>
-    <% } else if (activeTab === 'merged') { %>
-      <p class="lead">Merged implementations for this repository.</p>
-    <% } else { %>
-      <p class="lead">Released implementations for this repository.</p>
-    <% } %>
+    <p class="lead">
+      Stories committed to this repository, with the tasks refined from each one
+      and where every task stands: not started, implementing, implemented,
+      merged, or released.
+    </p>
   </header>
 
-  <nav class="tabs" aria-label="Repository sections">
-    <% tabs.forEach((tab) => { %>
-      <% const current = tab.key === activeTab; %>
-      <a
-        class="tab<%= current ? ' tab--active' : '' %>"
-        href="<%= tab.href %>"
-        <%- current ? 'aria-current="page"' : '' %>
-      ><%= tab.label %></a>
-    <% }) %>
-  </nav>
-
-  <% if (activeTab === 'implementation') { %>
   <% if (status === 'ok') { %>
-    <% if (summary.total === 0) { %>
+    <% if (progress.stories.length === 0 && progress.unlinked.length === 0 && progress.lifecycleOnly.length === 0) { %>
       <div class="state">
-        <h2>No task implementations yet</h2>
+        <h2>No stories yet</h2>
         <p>
-          The agents have not started any task implementation in this repository.
-          Push a change to a backlog task to create the first one.
+          Stories committed to this repository's backlog will appear here, with
+          the tasks the refinement agent creates from them.
         </p>
       </div>
     <% } else { %>
       <p class="tally">
-        <span class="tally__count"><%= summary.total %></span>
-        <%= summary.total === 1 ? 'implementation' : 'implementations' %>
+        <span class="tally__count"><%= progress.stories.length %></span>
+        <%= progress.stories.length === 1 ? 'story' : 'stories' %>
         <% if (summary.lastUpdatedLabel) { %>
           <span class="tally__aside">last update <%= summary.lastUpdatedLabel %></span>
         <% } %>
       </p>
 
-      <section class="summary" aria-label="Implementations by status">
-        <ul class="pill-row">
-          <% statusCounts.forEach((entry) => { %>
-            <li class="pill pill--<%= entry.tone %>">
-              <span class="pill__count"><%= entry.count %></span>
-              <%= entry.label %>
-            </li>
-          <% }) %>
-        </ul>
-      </section>
+      <% if (progress.totalTasks > 0) { %>
+        <section class="summary" aria-label="Tasks by state">
+          <ul class="pill-row">
+            <% progress.totals.forEach((count) => { %>
+              <% if (count.count > 0) { %>
+                <li class="pill pill--<%= count.state %>">
+                  <span class="pill__count"><%= count.count %></span>
+                  <%= count.label %>
+                </li>
+              <% } %>
+            <% }) %>
+          </ul>
+        </section>
+      <% } %>
 
-      <ol class="impls">
-        <% implementations.forEach((implementation) => { %>
-          <li class="impl">
-            <div class="impl__head">
-              <span class="impl__task"><%= implementation.taskId %></span>
-              <span class="pill pill--<%= implementation.tone %>"><%= implementation.statusLabel %></span>
-            </div>
-            <div class="impl__progress">
-              <% if (implementation.progress.failed) { %>
-                <p class="impl__progress-state impl__progress-state--failed">Cycle failed</p>
-              <% } else if (!implementation.progress.known) { %>
-                <p class="impl__progress-state impl__progress-state--unknown">
-                  Unknown lifecycle state — progress cannot be shown for it.
-                </p>
+      <% progress.stories.forEach((story) => { %>
+        <section class="story">
+          <header class="story__head">
+            <h2 class="story__title">
+              <% if (story.id) { %><span class="story__id"><%= story.id %></span><% } %>
+              <% if (story.url) { %>
+                <a href="<%= story.url %>"><%= story.title %></a>
               <% } else { %>
-                <ol class="progress" aria-label="Implementation progress">
-                  <% implementation.progress.stages.forEach((stage) => { %>
-                    <li
-                      class="progress__stage progress__stage--<%= stage.state %>"
-                      <%- stage.state === 'current' ? 'aria-current="step"' : '' %>
-                    >
-                      <span class="progress__marker" aria-hidden="true"></span>
-                      <span class="progress__label"><%= stage.label %></span>
-                    </li>
-                  <% }) %>
-                </ol>
+                <%= story.title %>
               <% } %>
-              <% if (implementation.progress.detail) { %>
-                <p class="impl__next"><%= implementation.progress.detail %></p>
-              <% } %>
-              <% if (implementation.progress.handOff) { %>
-                <p class="impl__handoff">
-                  Hand-off round
-                  <span class="num"><%= implementation.progress.handOff.round %></span>
-                  of
-                  <span class="num"><%= implementation.progress.handOff.bound %></span>
-                </p>
-              <% } %>
-            </div>
-            <dl class="impl__meta">
-              <div class="impl__field">
-                <dt>Branch</dt>
-                <dd><code><%= implementation.implementBranch %></code></dd>
-              </div>
-              <div class="impl__field">
-                <dt>Merge request</dt>
-                <dd>
-                  <% if (implementation.mrUrl) { %>
-                    <a href="<%= implementation.mrUrl %>"><%= implementation.mrNumber ? '#' + implementation.mrNumber : 'Open merge request' %></a>
-                  <% } else { %>
-                    <span class="muted">Not opened yet</span>
-                  <% } %>
-                </dd>
-              </div>
-              <div class="impl__field">
-                <dt>Hand-off round</dt>
-                <dd class="num"><%= implementation.handOffRound %></dd>
-              </div>
-              <div class="impl__field">
-                <dt>Last update</dt>
-                <dd><time datetime="<%= implementation.updatedAt.toISOString() %>"><%= implementation.updatedLabel %></time></dd>
-              </div>
-            </dl>
-            <% if (implementation.failureReason) { %>
-              <p class="impl__failure"><span>Failure</span> <%= implementation.failureReason %></p>
+            </h2>
+            <% if (!story.notRefined) { %>
+              <p class="story__summary"><%= story.summary %></p>
+              <ul class="pill-row" aria-label="Story progress">
+                <% story.progress.forEach((count) => { %>
+                  <li class="pill pill--<%= count.state %>">
+                    <span class="pill__count"><%= count.count %></span>
+                    <%= count.label %>
+                  </li>
+                <% }) %>
+              </ul>
             <% } %>
-          </li>
-        <% }) %>
-      </ol>
+          </header>
+          <% if (story.notRefined) { %>
+            <p class="story__note">Not refined yet — the refinement agent has not turned this story into tasks.</p>
+          <% } else { %>
+            <%- include('partials/task-list', { tasks: story.tasks }) %>
+          <% } %>
+        </section>
+      <% }) %>
+
+      <% if (progress.unlinked.length > 0) { %>
+        <section class="story story--detached">
+          <header class="story__head">
+            <h2 class="story__title">Tasks without a story</h2>
+            <p class="story__note">
+              These tasks name no story on the default branch — they were refined
+              before tasks recorded their story, or their story is not committed yet.
+            </p>
+          </header>
+          <%- include('partials/task-list', { tasks: progress.unlinked }) %>
+        </section>
+      <% } %>
+
+      <% if (progress.lifecycleOnly.length > 0) { %>
+        <section class="story story--detached">
+          <header class="story__head">
+            <h2 class="story__title">Work without a task file</h2>
+            <p class="story__note">
+              The lifecycle store has work for these task ids, but no matching
+              backlog task file is on the default branch.
+            </p>
+          </header>
+          <%- include('partials/task-list', { tasks: progress.lifecycleOnly }) %>
+        </section>
+      <% } %>
     <% } %>
+  <% } else if (status === 'not-configured') { %>
+    <div class="state state--warning">
+      <h2>Backlog not readable</h2>
+      <p><%= message %></p>
+      <p><a href="<%= href %>">Reload this page</a> after fixing the watched entry.</p>
+    </div>
   <% } else if (status === 'unavailable') { %>
     <div class="state state--warning">
-      <h2>Work state unavailable</h2>
+      <h2>Repository work unavailable</h2>
       <p><%= message %></p>
       <p>
-        The watched repository list still renders. Start the dev database with
-        <code>just postgres-up</code> or check <code>POSTGRES_DSN</code>, then
+        The watched repository list still renders. Check the provider and the
+        dev database (<code>just postgres-up</code>, <code>POSTGRES_DSN</code>), then
         <a href="<%= href %>">reload this page</a>.
       </p>
     </div>
@@ -154,23 +133,6 @@
         Fix the watched-repositories config, then
         <a href="<%= href %>">reload this page</a>.
       </p>
-    </div>
-  <% } %>
-  <% } else { %>
-    <div class="state">
-      <% if (activeTab === 'requirements') { %>
-        <h2>No requirements yet</h2>
-        <p>Committed stories (requirements) for this repository will appear here once they exist.</p>
-      <% } else if (activeTab === 'tasks') { %>
-        <h2>No tasks yet</h2>
-        <p>Refined tasks for this repository will appear here once they exist.</p>
-      <% } else if (activeTab === 'merged') { %>
-        <h2>No merged work yet</h2>
-        <p>Merged implementations for this repository will appear here once they exist.</p>
-      <% } else { %>
-        <h2>No released work yet</h2>
-        <p>Released implementations for this repository will appear here once they exist.</p>
-      <% } %>
     </div>
   <% } %>
 </main>

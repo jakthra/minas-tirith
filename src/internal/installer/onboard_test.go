@@ -79,7 +79,7 @@ func TestOnboardFullFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read config: %v", err)
 	}
-	want := []configstore.Repository{{Project: "widgets", Secret: "generated-secret", Token: "repo-token"}}
+	want := []configstore.Repository{{Project: "widgets", Secret: "generated-secret", Token: "repo-token", URL: "http://forgejo.test:3000/acme/widgets"}}
 	if len(repos) != 1 || repos[0] != want[0] {
 		t.Errorf("config entries = %+v, want %+v", repos, want)
 	}
@@ -146,8 +146,14 @@ func TestOnboardWebhookFailureLeavesNoConfigEntry(t *testing.T) {
 func TestOnboardConfigWriteFailureIsReported(t *testing.T) {
 	fake := provider.NewFake()
 	fake.SeedFiles("acme/widgets", "main", nil)
-	// A directory is not a writable config file: the write fails.
-	configPath := t.TempDir()
+	// The config file is missing (an empty config) but its directory is
+	// read-only, so the write fails after the webhook is created.
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "watched.yaml")
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 
 	opts := onboardOptions(t, fake, configPath, "\nacme/widgets\nrepo-token\n")
 	_, err := Onboard(context.Background(), opts)
@@ -228,6 +234,83 @@ func TestOnboardRejectsMissingTargets(t *testing.T) {
 	}
 }
 
+func TestOnboardRejectsAlreadyWatchedProject(t *testing.T) {
+	fake := provider.NewFake()
+	fake.SeedFiles("acme/widgets", "main", nil)
+	configPath := filepath.Join(t.TempDir(), "watched.yaml")
+	if err := configstore.NewFile(configPath).AddOrUpdate(configstore.Repository{
+		Project: "widgets", Secret: "existing-secret", Token: "existing-token",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts := onboardOptions(t, fake, configPath, "\nacme/widgets\nrepo-token\n")
+	_, err = Onboard(context.Background(), opts)
+	if !errors.Is(err, ErrAlreadyWatched) {
+		t.Fatalf("err = %v, want ErrAlreadyWatched", err)
+	}
+	if !strings.Contains(err.Error(), `project "widgets"`) {
+		t.Errorf("err = %v, want it to name the watched project", err)
+	}
+	if len(fake.WebhookCalls()) != 0 {
+		t.Error("webhook created for an already watched repository")
+	}
+	after, readErr := os.ReadFile(configPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if string(after) != string(before) {
+		t.Errorf("config changed on rejection:\n%s", after)
+	}
+}
+
+func TestOnboardRejectsAlreadyWatchedURL(t *testing.T) {
+	fake := provider.NewFake()
+	fake.SeedFiles("acme/widgets", "main", nil)
+	configPath := filepath.Join(t.TempDir(), "watched.yaml")
+	// A different project name, but the same repository address.
+	if err := configstore.NewFile(configPath).AddOrUpdate(configstore.Repository{
+		Project: "Garden", Secret: "garden-secret", URL: "http://forgejo.test:3000/acme/widgets/",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := onboardOptions(t, fake, configPath, "\nacme/widgets\nrepo-token\n")
+	_, err := Onboard(context.Background(), opts)
+	if !errors.Is(err, ErrAlreadyWatched) {
+		t.Fatalf("err = %v, want ErrAlreadyWatched", err)
+	}
+	if !strings.Contains(err.Error(), `project "Garden"`) {
+		t.Errorf("err = %v, want it to name the existing project", err)
+	}
+	if len(fake.WebhookCalls()) != 0 {
+		t.Error("webhook created for an already watched repository URL")
+	}
+}
+
+func TestOnboardRejectsBrokenConfigBeforeSideEffects(t *testing.T) {
+	fake := provider.NewFake()
+	fake.SeedFiles("acme/widgets", "main", nil)
+	configPath := filepath.Join(t.TempDir(), "watched.yaml")
+	if err := os.WriteFile(configPath, []byte("repos: [unclosed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := onboardOptions(t, fake, configPath, "\nacme/widgets\nrepo-token\n")
+	_, err := Onboard(context.Background(), opts)
+	var configErr *ConfigError
+	if !errors.As(err, &configErr) {
+		t.Fatalf("err = %v, want a ConfigError", err)
+	}
+	if len(fake.WebhookCalls()) != 0 {
+		t.Error("webhook created before the broken config was reported")
+	}
+}
+
 func TestProject(t *testing.T) {
 	tests := []struct {
 		repo, want string
@@ -274,6 +357,31 @@ func TestWebhookURL(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := WebhookURL(tt.listener, tt.project, tt.provider)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("url = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRepositoryURL(t *testing.T) {
+	tests := []struct {
+		name, forgejo, repository, want string
+		wantErr                         bool
+	}{
+		{name: "repository path", forgejo: "http://forgejo.test:3000", repository: "acme/widgets", want: "http://forgejo.test:3000/acme/widgets"},
+		{name: "trailing slash trimmed", forgejo: "https://forgejo.example.com/", repository: "root/BeanieGenie", want: "https://forgejo.example.com/root/BeanieGenie"},
+		{name: "relative url", forgejo: "forgejo.test:3000", repository: "acme/widgets", wantErr: true},
+		{name: "non-web scheme", forgejo: "ftp://forgejo.test:3000", repository: "acme/widgets", wantErr: true},
+		{name: "missing repository", forgejo: "http://forgejo.test:3000", repository: "", wantErr: true},
+		{name: "repository without owner", forgejo: "http://forgejo.test:3000", repository: "widgets", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := RepositoryURL(tt.forgejo, tt.repository)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
 			}

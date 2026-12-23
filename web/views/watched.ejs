@@ -1,9 +1,34 @@
-<%- include('partials/header', { title: 'Watched repositories', active: 'watched', nav: nav, activeRepository: null }) %>
+<%- include('partials/header', { title: 'Watched repositories', active: 'watched', nav: nav, activeRepository: null, services: services }) %>
 <main class="content">
   <header class="page-head">
     <h1>Watched repositories</h1>
     <p class="lead">Every project the listener accepts webhooks for, with the agents' work state.</p>
   </header>
+
+  <% if (addedProject) { %>
+    <div class="state state--success" role="status">
+      <h2>Repository added</h2>
+      <p>
+        <strong><%= addedProject %></strong> is now watched and appears in the
+        list below. Restart the listener to start accepting its webhook
+        deliveries.
+      </p>
+    </div>
+  <% } %>
+
+  <% if (formNotice) { %>
+    <div class="state state--notice" role="status">
+      <h2><%= formNotice.title %></h2>
+      <p><%= formNotice.message %></p>
+    </div>
+  <% } %>
+
+  <% if (formError) { %>
+    <div class="state state--error" role="alert">
+      <h2><%= formError.title %></h2>
+      <p><%= formError.message %></p>
+    </div>
+  <% } %>
 
   <% if (status === 'ok') { %>
     <% if (!workStateAvailable) { %>
@@ -25,7 +50,7 @@
     <section class="register" aria-label="Watched repositories">
       <ul class="register__list">
         <% repositories.forEach((repository) => { %>
-          <li>
+          <li class="register__item">
             <a class="register__row" href="<%= repository.href %>">
               <span class="register__name"><%= repository.project %></span>
               <span class="register__state">
@@ -46,17 +71,30 @@
                 <% } %>
               </span>
             </a>
+            <% if (repository.url) { %>
+              <a class="register__repo" href="<%= repository.url %>" target="_blank" rel="noopener noreferrer">
+                Repository<span aria-hidden="true"> ↗</span>
+              </a>
+            <% } %>
           </li>
         <% }) %>
       </ul>
     </section>
+
+    <% if (missingUrlNote) { %>
+      <p class="register__note">
+        Repositories without a “Repository ↗” link have no URL in the watched
+        config. Add <code>url: https://…</code> to the repository's entry, or
+        onboard it again, to link it.
+      </p>
+    <% } %>
   <% } else if (status === 'empty') { %>
     <div class="state">
       <h2>No watched repositories</h2>
       <p>
-        The watched-repositories config is empty. Run
-        <code>go run ./cmd/install</code> from <code>src/</code> to onboard a
-        repository.
+        The watched-repositories config is empty. Add a repository with the
+        form below, or run <code>go run ./cmd/install</code> from
+        <code>src/</code>.
       </p>
     </div>
   <% } else { %>
@@ -69,6 +107,61 @@
       </p>
     </div>
   <% } %>
+
+  <section class="onboard" aria-labelledby="onboard-title">
+    <header class="onboard__head">
+      <h2 id="onboard-title">Add a repository</h2>
+      <p>
+        Creates the repository's webhook on Forgejo and writes its entry to the
+        watched config. The access token is passed to the onboarding helper only
+        and is never stored in this page.
+      </p>
+    </header>
+    <form class="onboard__form" method="post" action="/">
+      <label class="field">
+        <span class="field__label">Provider</span>
+        <select name="provider">
+          <option value="forgejo" <%= form.provider === 'forgejo' ? 'selected' : '' %>>Forgejo</option>
+        </select>
+      </label>
+      <label class="field">
+        <span class="field__label">Repository</span>
+        <input
+          type="text"
+          name="repository"
+          value="<%= form.repository %>"
+          placeholder="owner/name or repository URL"
+          autocomplete="off"
+          spellcheck="false"
+          required
+        />
+      </label>
+      <label class="field">
+        <span class="field__label">Forgejo base URL</span>
+        <input
+          type="url"
+          name="forgejoUrl"
+          value="<%= form.forgejoUrl %>"
+          placeholder="https://forgejo.example.com"
+          autocomplete="url"
+          spellcheck="false"
+          required
+        />
+      </label>
+      <label class="field">
+        <span class="field__label">Access token</span>
+        <input
+          type="password"
+          name="token"
+          value=""
+          autocomplete="new-password"
+          spellcheck="false"
+          required
+        />
+      </label>
+      <button class="onboard__submit" type="submit">Add repository</button>
+    </form>
+  </section>
 
   <p class="config">
     <span class="config__label">Watched config</span>

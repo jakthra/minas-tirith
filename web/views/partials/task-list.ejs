@@ -1,0 +1,102 @@
+<ol class="tasks">
+  <% tasks.forEach((task) => { %>
+    <li class="task">
+      <div class="task__head">
+        <% if (task.id) { %><span class="task__id"><%= task.id %></span><% } %>
+        <% if (task.url) { %>
+          <a class="task__title" href="<%= task.url %>"><%= task.title %></a>
+        <% } else { %>
+          <span class="task__title"><%= task.title %></span>
+        <% } %>
+        <span class="state-badge state-badge--<%= task.state %>"><%= task.stateLabel %></span>
+      </div>
+
+      <% if (task.source && task.source.kind === 'merge-request') { %>
+        <p class="task__source">
+          Proposed by
+          <% if (task.source.url) { %>
+            <a href="<%= task.source.url %>"><%= task.source.label %></a>
+          <% } else { %>
+            <%= task.source.label %>
+          <% } %>
+        </p>
+      <% } %>
+
+      <% if (task.state === 'implementing' || task.state === 'implemented') { %>
+        <div class="task__detail">
+          <p class="task__status">
+            <%= task.lifecycle.statusLabel %>
+            <% if (task.unknownStatus) { %>
+              <span class="muted">— a lifecycle state this UI does not know</span>
+            <% } %>
+            <% if (task.lifecycle.tone === 'attention') { %>
+              <span class="task__attention">Needs user attention</span>
+            <% } %>
+          </p>
+          <% if (task.lifecycle.progress.stages.length > 0) { %>
+            <ol class="progress" aria-label="Implementation progress">
+              <% task.lifecycle.progress.stages.forEach((stage) => { %>
+                <li
+                  class="progress__stage progress__stage--<%= stage.state %>"
+                  <%- stage.state === 'current' ? 'aria-current="step"' : '' %>
+                >
+                  <span class="progress__marker" aria-hidden="true"></span>
+                  <span class="progress__label"><%= stage.label %></span>
+                </li>
+              <% }) %>
+            </ol>
+          <% } %>
+          <% if (task.lifecycle.progress.detail) { %>
+            <p class="task__note"><%= task.lifecycle.progress.detail %></p>
+          <% } %>
+          <% if (task.lifecycle.progress.handOff) { %>
+            <p class="task__note">
+              Hand-off round
+              <span class="num"><%= task.lifecycle.progress.handOff.round %></span>
+              of
+              <span class="num"><%= task.lifecycle.progress.handOff.bound %></span>
+            </p>
+          <% } %>
+          <p class="task__note">
+            Merge request
+            <% if (task.mrUrl) { %>
+              <a href="<%= task.mrUrl %>"><%= task.mrNumber ? '#' + task.mrNumber : 'Open merge request' %></a>
+            <% } else { %>
+              <span class="muted">not opened yet</span>
+            <% } %>
+          </p>
+          <% if (task.lifecycle.failureReason) { %>
+            <p class="task__failure"><span>Failure</span> <%= task.lifecycle.failureReason %></p>
+          <% } %>
+        </div>
+      <% } else if (task.state === 'merged') { %>
+        <p class="task__detail">
+          Merged
+          <% if (task.mergedLabel) { %>
+            <time datetime="<%= task.mergedAt.toISOString() %>"><%= task.mergedLabel %></time>
+          <% } %>
+          <% if (task.mrUrl) { %>
+            · <a href="<%= task.mrUrl %>"><%= task.mrNumber ? 'merge request #' + task.mrNumber : 'merge request' %></a>
+          <% } %>
+        </p>
+      <% } else if (task.state === 'released') { %>
+        <p class="task__detail">
+          Released in
+          <% if (task.release.url) { %>
+            <a href="<%= task.release.url %>"><%= task.release.tagName %></a>
+          <% } else { %>
+            <%= task.release.tagName %>
+          <% } %>
+          <% if (task.releasedLabel) { %>
+            <time datetime="<%= task.release.publishedAt.toISOString() %>"><%= task.releasedLabel %></time>
+          <% } %>
+          <% if (task.mrUrl) { %>
+            · <a href="<%= task.mrUrl %>"><%= task.mrNumber ? 'merge request #' + task.mrNumber : 'merge request' %></a>
+          <% } %>
+        </p>
+      <% } else { %>
+        <p class="task__detail muted">No implementation yet.</p>
+      <% } %>
+    </li>
+  <% }) %>
+</ol>

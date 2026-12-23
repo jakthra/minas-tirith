@@ -48,7 +48,7 @@ describe('navigation', () => {
 
     expect(nav.repositories.map((repository) => repository.badge)).toEqual([
       { tone: 'active', label: '2 active' },
-      { tone: 'complete', label: '3 ready' },
+      { tone: 'complete', label: '3 implemented' },
       { tone: 'idle', label: 'idle' },
     ]);
   });

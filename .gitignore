@@ -9,3 +9,6 @@
 /web/dist/
 /web/coverage/
 /web/*.tsbuildinfo
+
+# The onboarding helper built by `just build-onboard`.
+/web/bin/

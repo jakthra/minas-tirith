@@ -1,0 +1,15 @@
+<section class="services" aria-label="Service status">
+  <p class="services__label">Services</p>
+  <ul class="services__list">
+    <% services.forEach((service) => { %>
+      <li class="service service--<%= service.state %>">
+        <span class="service__dot" aria-hidden="true"></span>
+        <span class="service__name"><%= service.label %></span>
+        <span class="service__state"><%= service.state === 'up' ? 'Up' : service.state === 'down' ? 'Down' : 'Unknown' %></span>
+        <% if (service.detail) { %>
+          <span class="service__detail"><%= service.detail %></span>
+        <% } %>
+      </li>
+    <% }) %>
+  </ul>
+</section>

@@ -27,6 +27,11 @@ type Repository struct {
 	// content, creating webhooks). It is optional — the listener only
 	// needs the webhook secret — and there is no shared fallback token.
 	Token string
+
+	// URL is the repository's web address on its provider, used only to
+	// link to it from operator pages. It is optional: entries written
+	// before the field existed load without one.
+	URL string
 }
 
 // Store loads watched repositories and their webhook secrets from a

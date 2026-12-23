@@ -281,6 +281,11 @@ type CommitTicketsInput struct {
 	// StoryPath is the story file the tickets were refined from (for
 	// the commit message).
 	StoryPath string `json:"story_path"`
+	// StoryID is the refined story's backlog id (e.g. TASK-001), written
+	// to each ticket as its parent_task_id so the story → task link
+	// survives the refinement merge request merging. Empty when the
+	// story carries no id.
+	StoryID string `json:"story_id,omitempty"`
 	// Tickets are the generated implementation tickets to write.
 	Tickets []Ticket `json:"tickets"`
 	// IDHint is the next task id the workflow suggests, so a commit
@@ -336,7 +341,7 @@ func (a *Activities) CommitTickets(ctx context.Context, in CommitTicketsInput) (
 		path := ticketFilePath(id, t.Title)
 		changes = append(changes, provider.FileChange{
 			Path:    path,
-			Content: []byte(renderTicketFile(id, t, now)),
+			Content: []byte(renderTicketFile(id, t, in.StoryID, now)),
 		})
 		paths = append(paths, path)
 	}
@@ -433,8 +438,11 @@ func titleSlug(title string) string {
 // renderTicketFile renders one generated ticket as a backlog.md-format
 // markdown file: frontmatter (id, title, status, dates, ordinal) plus
 // the ticket description as the body. The field set follows the backlog
-// CLI's task format.
-func renderTicketFile(id int, t Ticket, now string) string {
+// CLI's task format. A non-empty storyID is written as the ticket's
+// parent_task_id, the field the backlog CLI uses for parent tasks, so the
+// story link survives later CLI edits and the refinement merge request
+// merging.
+func renderTicketFile(id int, t Ticket, storyID, now string) string {
 	var b strings.Builder
 	b.WriteString("---\n")
 	fmt.Fprintf(&b, "id: TASK-%03d\n", id)
@@ -445,6 +453,9 @@ func renderTicketFile(id int, t Ticket, now string) string {
 	fmt.Fprintf(&b, "updated_date: '%s'\n", now)
 	b.WriteString("labels: []\n")
 	b.WriteString("dependencies: []\n")
+	if storyID != "" {
+		fmt.Fprintf(&b, "parent_task_id: %s\n", yamlScalar(storyID))
+	}
 	b.WriteString("type: task\n")
 	fmt.Fprintf(&b, "ordinal: %d\n", id*1000)
 	b.WriteString("---\n\n")

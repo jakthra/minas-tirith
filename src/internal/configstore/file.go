@@ -3,6 +3,7 @@ package configstore
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 
@@ -12,12 +13,14 @@ import (
 // File is a Store over a declarative config file: a YAML document — the
 // shape a Kubernetes ConfigMap mounts, and JSON parses too, YAML being
 // its superset — declaring every watched repository with its own webhook
-// secret and, optionally, its own provider access token:
+// secret and, optionally, its own provider access token and repository
+// URL:
 //
 //	repos:
 //	  - project: BeanieGenie
 //	    secret: s3cret
 //	    token: beanie-forgejo-token
+//	    url: https://forgejo.example.com/root/BeanieGenie
 //	  - project: Garden
 //	    secret: another-secret
 //
@@ -67,8 +70,8 @@ func (f *File) parse(data []byte) (fileDocument, error) {
 // half-written config behind. A missing file is created: the installer
 // onboarding the first repository has no config to update yet.
 //
-// The repository's project and webhook secret are required; its token is
-// optional, like in the file.
+// The repository's project and webhook secret are required; its token
+// and URL are optional, like in the file.
 func (f *File) AddOrUpdate(repo Repository) error {
 	switch {
 	case repo.Project == "":
@@ -82,7 +85,7 @@ func (f *File) AddOrUpdate(repo Repository) error {
 		return err
 	}
 
-	entry := fileEntry{Project: repo.Project, Secret: repo.Secret, Token: repo.Token}
+	entry := fileEntry{Project: repo.Project, Secret: repo.Secret, Token: repo.Token, URL: repo.URL}
 	found := false
 	for i, e := range doc.Repos {
 		if e.Project == repo.Project {
@@ -168,6 +171,9 @@ type fileEntry struct {
 	// Token is optional: entries without a provider access token (the
 	// listener needs none) serialize without the field.
 	Token string `yaml:"token,omitempty"`
+	// URL is optional: entries written before the field existed, or
+	// onboarded without a known provider address, serialize without it.
+	URL string `yaml:"url,omitempty"`
 }
 
 // repositories validates the parsed declarations and maps them onto
@@ -186,15 +192,35 @@ func (d fileDocument) repositories(path string) ([]Repository, error) {
 			errs = append(errs, fmt.Errorf("%s: repos[%d] (%s): webhook secret is required", path, i, e.Project))
 			continue
 		}
+		if err := validateURL(e.URL); err != nil {
+			errs = append(errs, fmt.Errorf("%s: repos[%d] (%s): repository url %w", path, i, e.Project, err))
+			continue
+		}
 		if _, dup := seen[e.Project]; dup {
 			errs = append(errs, fmt.Errorf("%s: repos[%d] (%s): project is declared more than once", path, i, e.Project))
 			continue
 		}
 		seen[e.Project] = struct{}{}
-		repos = append(repos, Repository{Project: e.Project, Secret: e.Secret, Token: e.Token})
+		repos = append(repos, Repository{Project: e.Project, Secret: e.Secret, Token: e.Token, URL: e.URL})
 	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
 	return repos, nil
+}
+
+// validateURL checks an optional repository URL: empty is fine, anything
+// else must be an absolute http(s) URL so operator pages can link to it.
+func validateURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("is not a valid URL: %w", err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("must be an absolute http(s) URL")
+	}
+	return nil
 }

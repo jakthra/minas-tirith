@@ -46,6 +46,79 @@ describe('WatchedConfigService', () => {
     expect(serialized).not.toContain('garden-secret');
   });
 
+  it('loads an optional repository URL without exposing secrets or tokens', async () => {
+    const path = await config(`repos:
+  - project: BeanieGenie
+    secret: beanie-secret
+    token: beanie-token
+    url: https://forgejo.example.com/root/BeanieGenie
+  - project: Garden
+    secret: garden-secret
+`);
+
+    const result = await new WatchedConfigService(path).load();
+
+    expect(result).toEqual({
+      status: 'ok',
+      repositories: [
+        { project: 'BeanieGenie', url: 'https://forgejo.example.com/root/BeanieGenie' },
+        { project: 'Garden' },
+      ],
+    });
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain('beanie-secret');
+    expect(serialized).not.toContain('beanie-token');
+    expect(serialized).not.toContain('garden-secret');
+  });
+
+  it('hands a watched entry\'s repository URL and token to the provider reader', async () => {
+    const path = await config(`repos:
+  - project: BeanieGenie
+    secret: beanie-secret
+    token: beanie-token
+    url: https://forgejo.example.com/root/BeanieGenie
+  - project: Garden
+    secret: garden-secret
+`);
+
+    const service = new WatchedConfigService(path);
+
+    await expect(service.entry('BeanieGenie')).resolves.toEqual({
+      status: 'ok',
+      entry: {
+        project: 'BeanieGenie',
+        url: 'https://forgejo.example.com/root/BeanieGenie',
+        token: 'beanie-token',
+      },
+    });
+    // An entry without a token carries none; the page model never gains one.
+    await expect(service.entry('Garden')).resolves.toEqual({
+      status: 'ok',
+      entry: { project: 'Garden' },
+    });
+    await expect(service.entry('Odin')).resolves.toEqual({ status: 'missing' });
+    await expect(new WatchedConfigService(join(directory, 'gone.yaml')).entry('Odin')).resolves.toMatchObject(
+      { status: 'error' },
+    );
+  });
+
+  it('reports a repository URL that a page must not link to', async () => {
+    const result = await new WatchedConfigService(
+      await config(`repos:
+  - project: BeanieGenie
+    secret: beanie-secret
+    url: javascript:alert(1)
+`),
+    ).load();
+
+    expect(result.status).toBe('error');
+    expect(result).toMatchObject({
+      message: expect.stringContaining(
+        'repos[0] (BeanieGenie): repository url must be an absolute http(s) URL',
+      ),
+    });
+  });
+
   it('parses JSON config, as the listener store does', async () => {
     const path = await config('{"repos":[{"project":"BeanieGenie","secret":"s3cret"}]}');
 

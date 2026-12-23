@@ -398,6 +398,7 @@ func TestCommitTickets(t *testing.T) {
 		Repository: "root/BeanieGenie",
 		Branch:     "refine/task-1-abc",
 		StoryPath:  "backlog/tasks/task-001 - Story.md",
+		StoryID:    "TASK-001",
 		Tickets: []Ticket{
 			{Title: "Add login endpoint", Description: "## Context\nNeed auth.\n\n## Acceptance Criteria\n- [ ] Works"},
 			{Title: "Add login tests", Description: "## Context\nCoverage."},
@@ -434,6 +435,7 @@ func TestCommitTickets(t *testing.T) {
 		"id: TASK-003",
 		"title: Add login endpoint",
 		"status: To Do",
+		"parent_task_id: TASK-001",
 		"ordinal: 3000",
 		"## Context",
 		"- [ ] Works",
@@ -442,9 +444,14 @@ func TestCommitTickets(t *testing.T) {
 			t.Errorf("ticket file misses %q:\n%s", want, file.Content)
 		}
 	}
-	// The frontmatter is valid backlog.md metadata for our own parser.
-	if meta := parseStoryMeta(string(file.Content)); meta.ID != "TASK-003" || meta.Title != "Add login endpoint" {
+	// The frontmatter is valid backlog.md metadata for our own parser,
+	// and the story link is readable from it.
+	meta := parseStoryMeta(string(file.Content))
+	if meta.ID != "TASK-003" || meta.Title != "Add login endpoint" {
 		t.Errorf("parseStoryMeta(ticket) = %+v, want TASK-003 / Add login endpoint", meta)
+	}
+	if meta.ParentID != "TASK-001" {
+		t.Errorf("parseStoryMeta(ticket).ParentID = %q, want TASK-001", meta.ParentID)
 	}
 }
 
@@ -604,12 +611,13 @@ func TestRenderTicketFile(t *testing.T) {
 	content := renderTicketFile(9, Ticket{
 		Title:       "Add login: with a colon",
 		Description: "## Context\nNeed auth.\n\n## Acceptance Criteria\n- [ ] Works",
-	}, "2026-10-28 21:05")
+	}, "TASK-001", "2026-10-28 21:05")
 	for _, want := range []string{
 		"id: TASK-009",
 		"status: To Do",
 		"created_date: '2026-10-28 21:05'",
 		"updated_date: '2026-10-28 21:05'",
+		"parent_task_id: TASK-001",
 		"type: task",
 		"ordinal: 9000",
 		"## Context",
@@ -620,10 +628,22 @@ func TestRenderTicketFile(t *testing.T) {
 		}
 	}
 	// The frontmatter is valid backlog.md metadata for our own parser,
-	// including the title that needs YAML quoting.
+	// including the title that needs YAML quoting and the story link.
 	meta := parseStoryMeta(content)
 	if meta.ID != "TASK-009" || meta.Title != "Add login: with a colon" {
 		t.Errorf("parseStoryMeta(ticket) = %+v, want TASK-009 / Add login: with a colon", meta)
+	}
+	if meta.ParentID != "TASK-001" {
+		t.Errorf("parseStoryMeta(ticket).ParentID = %q, want TASK-001", meta.ParentID)
+	}
+
+	// A story without an id leaves the link out entirely.
+	withoutStory := renderTicketFile(9, Ticket{Title: "A ticket", Description: "Body"}, "", "2026-10-28 21:05")
+	if strings.Contains(withoutStory, "parent_task_id") {
+		t.Errorf("ticket without a story id carries a parent link:\n%s", withoutStory)
+	}
+	if meta := parseStoryMeta(withoutStory); meta.ParentID != "" {
+		t.Errorf("parseStoryMeta(ticket).ParentID = %q, want empty", meta.ParentID)
 	}
 }
 
@@ -802,6 +822,11 @@ Add user login with JWT.
 		}
 		if !strings.Contains(string(file.Content), "id: TASK-") {
 			t.Errorf("ticket file %s has no task id frontmatter:\n%s", want, file.Content)
+		}
+		// The workflow passes the story id, so each ticket records the
+		// story it was refined from and the link survives the MR merging.
+		if !strings.Contains(string(file.Content), "parent_task_id: TASK-001") {
+			t.Errorf("ticket file %s has no story link:\n%s", want, file.Content)
 		}
 	}
 

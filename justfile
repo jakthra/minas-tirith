@@ -14,11 +14,19 @@ test:
 test-web:
     npm test
 
+# Build the non-interactive onboarding helper the web UI calls, so adding
+# a repository from the page reuses the installer without a Go toolchain at
+# web runtime.
+[working-directory('src')]
+build-onboard:
+    go build -o ../web/bin/minas-tirith-onboard ./cmd/onboard
+
 # Run the operator web UI on http://localhost:3001 (reads src/watched.yaml
 # unless WATCHED_CONFIG points elsewhere; reads lifecycle state at
 # POSTGRES_DSN, defaulting to the dev database `just postgres-up` starts).
+# Builds the onboarding helper first so the page can add repositories.
 [working-directory('web')]
-run-web:
+run-web: build-onboard
     npm run start
 
 # Onboard the dev template repository to the running listener (see README).

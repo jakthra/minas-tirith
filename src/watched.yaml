@@ -1,6 +1,9 @@
 repos:
     - project: BeanieGenie
       secret: s3cret
+      url: http://localhost:3000/root/BeanieGenie
     - project: Odin
       secret: 798626561049b928d992515819b1665706e70cf4a12a6613a7dfee5b16af5b37
       token: 5a287a368d5ba1f53b34c966658122366e016a87
+      url: http://localhost:3000/root/Odin
+

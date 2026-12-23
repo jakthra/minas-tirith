@@ -687,6 +687,8 @@ by Go DDL. Files live at
 creation, foreign key to the implementation). `00002_awaiting_user_status.sql`
 widens the status check with `awaiting_user`; its down migration folds parked
 rows back into `awaiting_refiner` so the older constraint still applies.
+`00003_service_heartbeats.sql` adds `service_heartbeats` (one liveness row
+per service, refreshed by the worker and read by the web UI).
 
 The files are embedded with `//go:embed migrations/*.sql` and applied at
 worker startup by `lifecycle.Migrate` (`goose.Up`) through the same `pgxpool`

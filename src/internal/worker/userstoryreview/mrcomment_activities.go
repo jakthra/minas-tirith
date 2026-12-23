@@ -761,8 +761,9 @@ func normalizeTicketContent(content string) string {
 
 // validateTicketUpdate checks one normalized ticket rewrite against the
 // ticket's current content: the rewrite must keep the ticket's
-// frontmatter and its id. The agent refines the tickets it generated, so
-// a rewrite that lost either is a bad interpretation.
+// frontmatter and its id, and must not change the story it was refined
+// from. The agent refines the tickets it generated, so a rewrite that
+// lost either is a bad interpretation.
 func validateTicketUpdate(original, updated string) error {
 	_, origOK := frontmatterBlock(original)
 	_, updOK := frontmatterBlock(updated)
@@ -772,21 +773,30 @@ func validateTicketUpdate(original, updated string) error {
 	if !origOK {
 		return errors.New("ticket carries no frontmatter to preserve")
 	}
-	origID := parseStoryMeta(original).ID
-	updID := parseStoryMeta(updated).ID
-	if origID == "" {
+	origMeta := parseStoryMeta(original)
+	updMeta := parseStoryMeta(updated)
+	if origMeta.ID == "" {
 		return errors.New("ticket carries no id to preserve")
 	}
-	if origID != updID {
-		return fmt.Errorf("updated ticket changed the id %q to %q", origID, updID)
+	if origMeta.ID != updMeta.ID {
+		return fmt.Errorf("updated ticket changed the id %q to %q", origMeta.ID, updMeta.ID)
+	}
+	// A rewrite that drops the link is repaired from the original by
+	// updatedTicketContent; a rewrite that points the ticket at another
+	// story is a bad interpretation and fails.
+	if updMeta.ParentID != "" && updMeta.ParentID != origMeta.ParentID {
+		return fmt.Errorf("updated ticket changed the parent_task_id %q to %q",
+			origMeta.ParentID, updMeta.ParentID)
 	}
 	return nil
 }
 
 // updatedTicketContent normalizes and validates one ticket rewrite
 // against the ticket's current content and returns the content to
-// commit. The updated_date line is set to now. A ticket without
-// frontmatter (not one the agent generated) fails the update.
+// commit. The updated_date line is set to now and a dropped
+// parent_task_id is restored, so the story → task link survives
+// refinement feedback. A ticket without frontmatter (not one the agent
+// generated) fails the update.
 func updatedTicketContent(original, updated, now string) (string, error) {
 	updated = normalizeTicketContent(updated)
 	if err := validateTicketUpdate(original, updated); err != nil {
@@ -796,7 +806,25 @@ func updatedTicketContent(original, updated, now string) (string, error) {
 	if !ok {
 		return "", errors.New("updated ticket lost the frontmatter block")
 	}
+	content, ok = ensureParentTaskID(content, parseStoryMeta(original).ParentID)
+	if !ok {
+		return "", errors.New("updated ticket lost the frontmatter block")
+	}
 	return content, nil
+}
+
+// frontmatterEnd returns the index of the line closing content's YAML
+// frontmatter, or -1 when the lines carry no frontmatter block.
+func frontmatterEnd(lines []string) int {
+	if len(lines) < 2 || strings.TrimRight(lines[0], "\r") != "---" {
+		return -1
+	}
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimRight(lines[i], "\r") == "---" {
+			return i
+		}
+	}
+	return -1
 }
 
 // bumpUpdatedDate rewrites the updated_date line inside content's YAML
@@ -805,16 +833,7 @@ func updatedTicketContent(original, updated, now string) (string, error) {
 // frontmatter block.
 func bumpUpdatedDate(content, now string) (string, bool) {
 	lines := strings.Split(content, "\n")
-	if len(lines) < 2 || strings.TrimRight(lines[0], "\r") != "---" {
-		return content, false
-	}
-	end := -1
-	for i := 1; i < len(lines); i++ {
-		if strings.TrimRight(lines[i], "\r") == "---" {
-			end = i
-			break
-		}
-	}
+	end := frontmatterEnd(lines)
 	if end < 0 {
 		return content, false
 	}
@@ -832,6 +851,31 @@ func bumpUpdatedDate(content, now string) (string, bool) {
 	if !replaced {
 		out = append(out, "updated_date: '"+now+"'")
 	}
+	out = append(out, lines[end:]...)
+	return strings.Join(out, "\n"), true
+}
+
+// ensureParentTaskID restores the story link in content's frontmatter:
+// when parentID is non-empty and the rewrite dropped parent_task_id, the
+// line is inserted before the closing ---. It reports false when content
+// has no frontmatter block.
+func ensureParentTaskID(content, parentID string) (string, bool) {
+	lines := strings.Split(content, "\n")
+	end := frontmatterEnd(lines)
+	if end < 0 {
+		return content, false
+	}
+	if parentID == "" {
+		return content, true
+	}
+	for _, line := range lines[1:end] {
+		if strings.HasPrefix(strings.TrimSpace(line), "parent_task_id:") {
+			return content, true
+		}
+	}
+	out := make([]string, 0, len(lines)+1)
+	out = append(out, lines[:end]...)
+	out = append(out, "parent_task_id: "+yamlScalar(parentID))
 	out = append(out, lines[end:]...)
 	return strings.Join(out, "\n"), true
 }

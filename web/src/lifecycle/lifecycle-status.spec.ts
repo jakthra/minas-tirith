@@ -8,6 +8,8 @@ import {
   statusTone,
   summaryBadge,
   summaryTone,
+  TASK_STATE_LABELS,
+  taskStateForStatus,
 } from './lifecycle-status.js';
 
 describe('lifecycle status presentation', () => {
@@ -40,7 +42,10 @@ describe('lifecycle status presentation', () => {
 
   it('builds an at-a-glance badge label', () => {
     expect(summaryBadge({})).toEqual({ tone: 'idle', label: 'idle' });
-    expect(summaryBadge({ ready_for_review: 2 })).toEqual({ tone: 'complete', label: '2 ready' });
+    expect(summaryBadge({ ready_for_review: 2 })).toEqual({
+      tone: 'complete',
+      label: '2 implemented',
+    });
     expect(summaryBadge({ awaiting_user: 1, awaiting_refiner: 2 })).toEqual({
       tone: 'attention',
       label: '1 needs attention',
@@ -98,6 +103,46 @@ describe('lifecycle status presentation', () => {
       presentImplementation({ ...base, status: 'ready_for_review', failureReason: 'broke' }, now)
         .failureReason,
     ).toBeNull();
+  });
+});
+
+describe('task states', () => {
+  it('names the five states with one vocabulary', () => {
+    expect(TASK_STATE_LABELS).toEqual({
+      'not-started': 'Not started',
+      implementing: 'Implementing',
+      implemented: 'Implemented',
+      merged: 'Merged',
+      released: 'Released',
+    });
+  });
+
+  it('maps the lifecycle statuses onto implementing and implemented', () => {
+    for (const status of [
+      'implementation_started',
+      'awaiting_refiner',
+      'awaiting_user',
+      'refiner_answer_recorded',
+      'implementation_resumed',
+    ]) {
+      expect(taskStateForStatus(status)).toEqual({ state: 'implementing', unknown: false });
+    }
+    expect(taskStateForStatus('ready_for_review')).toEqual({
+      state: 'implemented',
+      unknown: false,
+    });
+    // A failed attempt is still an implementation attempt.
+    expect(taskStateForStatus('terminal_failure')).toEqual({
+      state: 'implementing',
+      unknown: false,
+    });
+  });
+
+  it('treats a status it does not know as implementing, flagged unknown', () => {
+    expect(taskStateForStatus('brand_new_state')).toEqual({
+      state: 'implementing',
+      unknown: true,
+    });
   });
 });
 

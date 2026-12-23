@@ -264,6 +264,7 @@ func UserStoryReviewWorkflow(ctx workflow.Context, in Input) (Result, error) {
 			Repository: in.Repository,
 			Branch:     rb.Name,
 			StoryPath:  storyPath,
+			StoryID:    content.meta.ID,
 			Tickets:    gen.Tickets,
 			IDHint:     nextID,
 		}).Get(ctx, &ct); err != nil {
@@ -364,16 +365,18 @@ func branchSlug(s string) string {
 	return strings.Trim(out, "-")
 }
 
-// storyMeta identifies a story for the merge request: the id and title
-// from its backlog.md frontmatter.
+// storyMeta identifies a backlog item from its frontmatter: the id, title,
+// and — for a refined task — the story it was refined from.
 type storyMeta struct {
-	ID    string
-	Title string
+	ID       string
+	Title    string
+	ParentID string
 }
 
-// parseStoryMeta extracts the story's id and title from the backlog.md
-// frontmatter of its content. A story without parseable frontmatter
-// yields empty fields; callers fall back to the file name.
+// parseStoryMeta extracts the backlog id, title, and parent task id from
+// the backlog.md frontmatter of a file's content. A file without
+// parseable frontmatter yields empty fields; callers fall back to the
+// file name.
 func parseStoryMeta(content string) storyMeta {
 	var meta storyMeta
 	block, ok := frontmatterBlock(content)
@@ -381,14 +384,16 @@ func parseStoryMeta(content string) storyMeta {
 		return meta
 	}
 	var fm struct {
-		ID    string `yaml:"id"`
-		Title string `yaml:"title"`
+		ID       string `yaml:"id"`
+		Title    string `yaml:"title"`
+		ParentID string `yaml:"parent_task_id"`
 	}
 	if err := yaml.Unmarshal([]byte(block), &fm); err != nil {
 		return meta
 	}
 	meta.ID = strings.TrimSpace(fm.ID)
 	meta.Title = strings.TrimSpace(fm.Title)
+	meta.ParentID = strings.TrimSpace(fm.ParentID)
 	return meta
 }
 

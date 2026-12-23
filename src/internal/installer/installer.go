@@ -63,6 +63,9 @@ type Options struct {
 	// DefaultProvider is preselected when the user accepts the
 	// default; empty means the first offered provider.
 	DefaultProvider string
+	// Provider preselects the git provider and skips its prompt; empty
+	// asks for it. A preset must be one of the offered providers.
+	Provider string
 	// Repository preselects the repository (owner/name) and skips its
 	// prompt; empty asks for it.
 	Repository string
@@ -118,9 +121,16 @@ func Run(ctx context.Context, opts Options) (*Answers, error) {
 		return nil, err
 	}
 
-	provider, err := p.chooseProvider(providers, defaultProvider)
-	if err != nil {
-		return nil, err
+	provider := strings.TrimSpace(opts.Provider)
+	var err error
+	if provider == "" {
+		provider, err = p.chooseProvider(providers, defaultProvider)
+		if err != nil {
+			return nil, err
+		}
+	} else if !contains(providers, provider) {
+		return nil, fmt.Errorf("installer: provider %q is not offered (offered: %s)",
+			provider, strings.Join(providers, ", "))
 	}
 	answers.Provider = provider
 

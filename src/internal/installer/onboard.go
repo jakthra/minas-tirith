@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"strings"
 
@@ -22,6 +23,54 @@ import (
 // bytes, hex-encoded to 64 characters. The secret signs webhook
 // deliveries (HMAC-SHA256), so it must be unguessable.
 const SecretBytes = 32
+
+// ErrAlreadyWatched reports that the repository is already present in
+// the watched-repositories config as the same project or repository URL.
+// Onboard detects it before creating a webhook or touching the config.
+var ErrAlreadyWatched = errors.New("installer: repository is already watched")
+
+// ProviderError reports a provider failure before any config entry is
+// written: building the client or creating the webhook.
+type ProviderError struct {
+	// Message describes the failure safely.
+	Message string
+	// Err is the underlying provider or client error.
+	Err error
+}
+
+// Error implements error.
+func (e *ProviderError) Error() string { return e.Message }
+
+// Unwrap implements errors.Unwrap.
+func (e *ProviderError) Unwrap() error { return e.Err }
+
+// ConfigError reports that the watched-repositories config could not be
+// read before onboarding or written after the webhook was created.
+type ConfigError struct {
+	// ConfigPath is the config file involved.
+	ConfigPath string
+	// Repository is the repository being onboarded.
+	Repository string
+	// WebhookURL and WebhookID name the webhook that already exists when
+	// writing failed; both are zero when the config could not be read
+	// before any webhook was created.
+	WebhookURL string
+	WebhookID  int64
+	// Err is the underlying config store error.
+	Err error
+}
+
+// Error implements error.
+func (e *ConfigError) Error() string {
+	if e.WebhookID == 0 {
+		return fmt.Sprintf("installer: read watched config %s: %v", e.ConfigPath, e.Err)
+	}
+	return fmt.Sprintf("installer: webhook %d created on %s at %s, but writing the config failed: %v",
+		e.WebhookID, e.Repository, e.WebhookURL, e.Err)
+}
+
+// Unwrap implements errors.Unwrap.
+func (e *ConfigError) Unwrap() error { return e.Err }
 
 // OnboardOptions configures Onboard: the prompt flow options plus the
 // onboarding targets.
@@ -68,8 +117,9 @@ type Result struct {
 
 // Onboard runs the interactive flow and connects the repository: it
 // creates the webhook on the provider with a freshly generated secret,
-// then writes the repository entry — project, secret, and per-repo
-// token — to the watched-repos config file so the listener watches it.
+// then writes the repository entry — project, secret, per-repo token,
+// and repository URL — to the watched-repos config file so the listener
+// watches it.
 //
 // The webhook is created first: when that fails, no config entry is
 // written, so the config never names a repository whose deliveries
@@ -101,6 +151,28 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	repositoryURL, err := RepositoryURL(opts.ForgejoURL, answers.Repository)
+	if err != nil {
+		return nil, err
+	}
+
+	// Reading the existing config first keeps re-adding a watched
+	// repository free of side effects: a duplicate project or repository
+	// URL is rejected before any provider call or config write.
+	store := configstore.NewFile(opts.ConfigPath)
+	existing, err := store.Repositories()
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, &ConfigError{ConfigPath: opts.ConfigPath, Repository: answers.Repository, Err: err}
+	}
+	for _, repo := range existing {
+		switch {
+		case repo.Project == project:
+			return nil, fmt.Errorf("%w: project %q is already configured", ErrAlreadyWatched, project)
+		case strings.TrimRight(repo.URL, "/") == repositoryURL:
+			return nil, fmt.Errorf("%w: %s is already configured as project %q",
+				ErrAlreadyWatched, repositoryURL, repo.Project)
+		}
+	}
 
 	newProvider := opts.NewProvider
 	if newProvider == nil {
@@ -108,7 +180,10 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*Result, error) {
 	}
 	client, err := newProvider(answers.Provider, opts.ForgejoURL, answers.Token)
 	if err != nil {
-		return nil, fmt.Errorf("installer: build %s client: %w", answers.Provider, err)
+		return nil, &ProviderError{
+			Message: fmt.Sprintf("installer: build %s client: %v", answers.Provider, err),
+			Err:     err,
+		}
 	}
 
 	generateSecret := opts.GenerateSecret
@@ -122,17 +197,25 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*Result, error) {
 
 	hook, err := client.CreateWebhook(ctx, answers.Repository, webhookURL, secret, opts.WebhookEvents)
 	if err != nil {
-		return nil, fmt.Errorf("installer: create webhook on %s: %w (no config entry written)", answers.Repository, err)
+		return nil, &ProviderError{
+			Message: fmt.Sprintf("installer: create webhook on %s: %v (no config entry written)", answers.Repository, err),
+			Err:     err,
+		}
 	}
 
-	store := configstore.NewFile(opts.ConfigPath)
 	if err := store.AddOrUpdate(configstore.Repository{
 		Project: project,
 		Secret:  secret,
 		Token:   answers.Token,
+		URL:     repositoryURL,
 	}); err != nil {
-		return nil, fmt.Errorf("installer: webhook %d created on %s at %s, but writing the config failed: %w",
-			hook.ID, answers.Repository, webhookURL, err)
+		return nil, &ConfigError{
+			ConfigPath: opts.ConfigPath,
+			Repository: answers.Repository,
+			WebhookURL: webhookURL,
+			WebhookID:  hook.ID,
+			Err:        err,
+		}
 	}
 
 	return &Result{
@@ -170,6 +253,21 @@ func WebhookURL(listenerURL, project, providerName string) (string, error) {
 		return "", errors.New("installer: project and provider are required for the webhook url")
 	}
 	return base + "/v1/" + url.PathEscape(project) + "/webhooks/" + url.PathEscape(providerName), nil
+}
+
+// RepositoryURL builds the repository's address on its provider:
+// forgejoURL + "/" + owner/name, the page operators jump to from the
+// watched-repositories list.
+func RepositoryURL(forgejoURL, repository string) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(forgejoURL), "/")
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("installer: invalid forgejo url %q: expected an absolute http(s) URL", forgejoURL)
+	}
+	if err := ValidateRepository(repository); err != nil {
+		return "", err
+	}
+	return base + "/" + repository, nil
 }
 
 // GenerateSecret returns a fresh webhook secret: SecretBytes random

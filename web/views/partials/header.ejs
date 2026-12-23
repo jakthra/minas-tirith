@@ -55,5 +55,6 @@
         <% if (nav.repositories.length > 0 && !nav.workStateAvailable) { %>
           <p class="nav-note">Work state unavailable</p>
         <% } %>
+        <%- include('services', { services: services }) %>
       </nav>
       <div class="page">

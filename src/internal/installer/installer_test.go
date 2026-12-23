@@ -154,6 +154,39 @@ func TestRunTokenOnTerminal(t *testing.T) {
 	}
 }
 
+func TestRunPresetProviderSkipsPrompt(t *testing.T) {
+	// Nothing is left to ask: the provider, repository, and token are
+	// all preset, so an empty input stream must not be read.
+	answers, out, err := run(t, Options{
+		In:         strings.NewReader(""),
+		Provider:   ProviderForgejo,
+		Repository: "acme/widgets",
+		Token:      "preset-token",
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	want := Answers{Provider: ProviderForgejo, Repository: "acme/widgets", Token: "preset-token"}
+	if *answers != want {
+		t.Errorf("answers = %+v, want %+v", *answers, want)
+	}
+	if strings.Contains(out, "Git provider:") {
+		t.Errorf("output prompts for a preset provider:\n%s", out)
+	}
+}
+
+func TestRunRejectsUnknownPresetProvider(t *testing.T) {
+	_, _, err := run(t, Options{
+		In:         strings.NewReader(""),
+		Provider:   "gitlab",
+		Repository: "acme/widgets",
+		Token:      "tok",
+	})
+	if err == nil || !strings.Contains(err.Error(), "not offered") {
+		t.Fatalf("err = %v, want one mentioning the unoffered provider", err)
+	}
+}
+
 func TestRunPresetAnswersSkipPrompts(t *testing.T) {
 	// Only the provider prompt remains; repository and token come from
 	// the options.
